@@ -451,7 +451,8 @@ export function substituteIds(
   const literals = ids
     .map((id) => `'${String(id).replaceAll("'", "''")}'`)
     .join(", ");
-  return sql.replaceAll(IDS_PLACEHOLDER, literals);
+  // A replacer function: in a replacement string `$$`, `$&`, `` $` `` and `$'` are patterns.
+  return sql.replaceAll(IDS_PLACEHOLDER, () => literals);
 }
 
 /**
