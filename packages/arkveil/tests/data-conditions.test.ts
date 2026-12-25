@@ -217,6 +217,8 @@ describe("applyWriteChecksContract", () => {
     });
 
     expect(response).toEqual({ touchSql: "SELECT a()", mode: "NORMAL" });
-    expect(violation).toMatch(/no phase for/);
+    expect(violation).toBe(
+      "DELETE returned an unexpected resultSql. The SDK ignored it",
+    );
   });
 });

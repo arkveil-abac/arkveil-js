@@ -99,22 +99,19 @@ export const DENY_SQL = "SELECT FALSE";
 export const DENY_CONDITION = "FALSE";
 
 /**
- * The `reason` value marking a fail-closed response for a well-formed dataset
- * id that is not registered in Arkveil. It means "deny, and tell the
- * operator": the write is blocked by a configuration gap (the dataset isn't
- * defined in Studio), not by policy. Surface it distinctly from an ordinary
- * policy deny.
+ * The `reason` value marking a fail-closed response: the server could not
+ * find usable dataset metadata. Check the dataset registration and the
+ * runtime mirror. Surface it distinctly from an ordinary policy deny.
  */
 export const METADATA_MISSING = "METADATA_MISSING";
 
 /**
  * The server-set `reason` marking an evaluation that read a payload value of
  * the wrong type for its attribute schema — `"u-42"` where `user.id` is a
- * `uuid`, `"abc"` where the schema says `integer`. The engine evaluated that
- * value as absent and the SQL stands as returned: it may still admit rows, so
- * this is not a synonym for a deny and never widens or narrows what the
- * server sent. Fix the payload or the schema, not the policy. A missing key or
- * a JSON `null` is an optional attribute and carries no reason.
+ * `uuid`, `"abc"` where the schema says `integer`. A condition that depends on
+ * it cannot grant access. Other conditions can still grant access. Use the
+ * checks the SDK returns. Fix the attribute value or its schema. A missing key
+ * or a JSON `null` is an optional attribute and carries no reason.
  */
 export const ATTRIBUTE_INCOMPATIBLE = "ATTRIBUTE_INCOMPATIBLE";
 
@@ -129,8 +126,8 @@ export const CONTRACT_VIOLATION = "CONTRACT_VIOLATION";
 
 /**
  * The client-synthesized `mode` returned when a conditions request could not
- * be completed (network failure, timeout, non-OK response) and the SDK failed
- * closed. Never sent by the server. Like any non-`"NORMAL"` mode it should be
+ * be completed (network failure, timeout, non-OK response) or was not sent,
+ * and the SDK failed closed. Never sent by the server. Like any non-`"NORMAL"` mode it should be
  * treated as degraded: honor the SQL, flag the call in diagnostics.
  */
 export const MODE_UNAVAILABLE = "UNAVAILABLE";
@@ -270,9 +267,10 @@ export interface WriteChecksResponse {
  *
  * @throws Error on the shapes the server answers 400 to — an unknown or
  *   missing `operation`, `ids` sent with `CREATE`, `ids` missing for
- *   `UPDATE`/`DELETE`. These are programming errors, not runtime conditions,
- *   so they surface loudly instead of being absorbed fail-closed. (No write
- *   proceeds either way: the caller never receives a check to pass.)
+ *   `UPDATE`/`DELETE` — and on an id that is not a string, a bigint or a
+ *   safe integer. These are programming errors, not runtime
+ *   conditions, so they surface loudly instead of being absorbed fail-closed.
+ *   (No write proceeds either way: the caller never receives a check to pass.)
  */
 export function prepareWriteChecksIds(
   operation: WriteOperation,
@@ -297,7 +295,56 @@ export function prepareWriteChecksIds(
       `ids are required for ${operation} — the checks are rendered over the named rows.`,
     );
   }
+  assertIds(ids);
   return ids.map((id) => String(id));
+}
+
+/**
+ * A check over an id that is `null` or `undefined` asks about no row and
+ * passes; a number past `Number.MAX_SAFE_INTEGER` may name another row; a row
+ * object or a boolean becomes a literal that names no row. An id is a string,
+ * a bigint or a safe integer. One loop by index, so a hole of a sparse array
+ * is an `undefined` too.
+ *
+ * @throws Error naming the first such id
+ */
+function assertIds(ids: readonly WriteCheckId[]): void {
+  for (let index = 0; index < ids.length; index++) {
+    const id = ids[index];
+    if (id === null || id === undefined) {
+      throw new Error(
+        `ids[${index}] is ${id}. Pass the primary keys your statement targets. ` +
+          "For CREATE, pass exactly the ids the insert returned.",
+      );
+    }
+    if (typeof id === "number" && !Number.isSafeInteger(id)) {
+      throw new Error(
+        `ids[${index}] is ${id}. Numeric ids must be safe integers with an absolute value no greater than ` +
+          "Number.MAX_SAFE_INTEGER. Keep large numeric keys as strings or bigints to avoid rounding.",
+      );
+    }
+    if (
+      typeof id !== "string" &&
+      typeof id !== "bigint" &&
+      typeof id !== "number"
+    ) {
+      throw new Error(
+        `ids[${index}] is ${describeNonKey(id)}, not a key. Pass the primary key values your statement targets, ` +
+          "for example rows.map((row) => row.id).",
+      );
+    }
+  }
+}
+
+function describeNonKey(id: unknown): string {
+  if (Array.isArray(id)) return "an array";
+  if (typeof id === "object") return "an object";
+  return `a ${typeof id}`;
+}
+
+/** How many times the `{{ids}}` template stands in the SQL. */
+function countTemplates(sql: string): number {
+  return sql.split(IDS_PLACEHOLDER).length - 1;
 }
 
 /** @throws Error when `operation` is not one a touch condition exists for. */
@@ -332,7 +379,10 @@ export function denyWriteChecks(
  * the operation requires that is missing is a **contract violation — deny**,
  * never proceed unchecked; absent fields mean "this operation has no such
  * phase" only where the timing table says so. An `{{ids}}` template is
- * expected on `CREATE`'s `resultSql` and nowhere else.
+ * expected on `CREATE`'s `resultSql`, exactly once, and nowhere else. A
+ * `CREATE` `resultSql` without one is the server's own deny when it carries a
+ * `reason` (`METADATA_MISSING`, or `MIRROR_STALE` / `MIRROR_EMPTY` from a
+ * runtime under `FAIL_CLOSED`): denied, with the server's `reason` and `mode`.
  *
  * @returns the response to hand back, and the violation to log (if any).
  */
@@ -362,16 +412,12 @@ export function applyWriteChecksContract(
 
   // A dataset that isn't registered denies with SELECT FALSE in every field
   // the operation has — a documented deny, not a malformed template.
-  if (response.reason !== METADATA_MISSING) {
+  if (operation !== "CREATE" && response.reason !== METADATA_MISSING) {
     const templated: string[] = [];
     if (expectsTouch && response.touchSql!.includes(IDS_PLACEHOLDER)) {
       templated.push("touchSql");
     }
-    if (
-      operation !== "CREATE" &&
-      expectsResult &&
-      response.resultSql!.includes(IDS_PLACEHOLDER)
-    ) {
+    if (expectsResult && response.resultSql!.includes(IDS_PLACEHOLDER)) {
       templated.push("resultSql");
     }
     if (templated.length > 0) {
@@ -386,10 +432,21 @@ export function applyWriteChecksContract(
           `${templated.join(" and ")}; ids are inlined server-side for this operation`,
       };
     }
-    if (
-      operation === "CREATE" &&
-      !response.resultSql!.includes(IDS_PLACEHOLDER)
-    ) {
+  }
+
+  if (operation === "CREATE") {
+    const templates = countTemplates(response.resultSql!);
+    if (templates > 1) {
+      return {
+        response: denyWriteChecks(
+          operation,
+          response.mode ?? MODE_UNAVAILABLE,
+          CONTRACT_VIOLATION,
+        ),
+        violation: `CREATE resultSql contains ${templates} ${IDS_PLACEHOLDER} templates. It must contain exactly one`,
+      };
+    }
+    if (templates === 0 && !response.reason) {
       return {
         response: denyWriteChecks(
           operation,
@@ -398,6 +455,9 @@ export function applyWriteChecksContract(
         ),
         violation: `CREATE resultSql carries no ${IDS_PLACEHOLDER} template to fill with the inserted rows' ids`,
       };
+    }
+    if (templates === 0) {
+      response = { ...response, resultSql: DENY_SQL };
     }
   }
 
@@ -417,7 +477,7 @@ export function applyWriteChecksContract(
   if (!expectsResult) delete trimmed.resultSql;
   return {
     response: trimmed,
-    violation: `${operation} response carries ${unexpected.join(" and ")}, which this operation has no phase for; ignoring it`,
+    violation: `${operation} returned an unexpected ${unexpected.join(" and ")}. The SDK ignored it`,
   };
 }
 
@@ -431,8 +491,9 @@ export function applyWriteChecksContract(
  * deny cases. `UPDATE`/`DELETE` checks arrive with their ids already inlined.
  *
  * @throws Error when `ids` is empty (an `IN ()` list is not valid SQL — with
- *   no rows touched there is nothing to check) or when the SQL contains no
- *   placeholder.
+ *   no rows touched there is nothing to check), when an id is not a
+ *   string, a bigint or a safe integer, or when the SQL contains
+ *   the placeholder not exactly once.
  */
 export function substituteIds(
   sql: string,
@@ -443,9 +504,16 @@ export function substituteIds(
       "substituteIds requires at least one id — with no rows touched there is nothing to check.",
     );
   }
-  if (!sql.includes(IDS_PLACEHOLDER)) {
+  assertIds(ids);
+  const templates = countTemplates(sql);
+  if (templates === 0) {
     throw new Error(
       `sql contains no ${IDS_PLACEHOLDER} placeholder — it is only present on a CREATE resultSql.`,
+    );
+  }
+  if (templates > 1) {
+    throw new Error(
+      `sql contains ${templates} ${IDS_PLACEHOLDER} templates — a CREATE resultSql carries exactly one.`,
     );
   }
   const literals = ids
@@ -462,12 +530,15 @@ export function substituteIds(
  * `false`.
  *
  * Denies (returns {@link DENY_SQL}) whenever the response cannot be completed
- * — no `resultSql` at all, or one with no template (an unregistered dataset,
- * a fail-closed response, or a contract violation, each already logged by
- * `buildWriteChecks`). Fail-closed: never return SQL that would pass.
+ * — no `resultSql` at all, or one without exactly one template. A CREATE
+ * denial can return `SELECT FALSE` without a template (missing dataset
+ * metadata, a fail-closed response, a contract violation). With a logger
+ * configured, `buildWriteChecks` reports each. Fail-closed: never return SQL
+ * that would pass.
  *
  * @throws Error when `insertedIds` is empty — an insert that produced no rows
- *   has nothing to authorize; skip the check instead of calling this.
+ *   has nothing to authorize; skip the check instead of calling this — and
+ *   when an id is not a string, a bigint or a safe integer.
  */
 export function resolveCreateResultSql(
   response: Pick<WriteChecksResponse, "resultSql">,
@@ -479,8 +550,9 @@ export function resolveCreateResultSql(
         "an insert that produced no rows has nothing to authorize.",
     );
   }
+  assertIds(insertedIds);
   const { resultSql } = response;
-  if (typeof resultSql !== "string" || !resultSql.includes(IDS_PLACEHOLDER)) {
+  if (typeof resultSql !== "string" || countTemplates(resultSql) !== 1) {
     return DENY_SQL;
   }
   return substituteIds(resultSql, insertedIds);

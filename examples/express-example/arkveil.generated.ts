@@ -8,9 +8,9 @@
 
 /** Union of every permission code defined in this Arkveil project. */
 export type ArkveilCodes =
-  | "content-service.article-delete"
-  | "user-service.user-create"
-  | "UserService.banUser";
+  | "content-service:article-delete"
+  | "user-service:user-create"
+  | "UserService:banUser";
 
 /** Shape of `user` attributes (from `arkveil schemas get user`). */
 export interface ArkveilUserAttributes {

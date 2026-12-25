@@ -15,7 +15,9 @@ function httpContext(request: unknown) {
 }
 
 function guardWith(response: Record<string, unknown>) {
-  const reflector = { getAllAndOverride: () => "orders:read" } as any;
+  const reflector = {
+    getAllAndOverride: () => ({ code: "orders:read" }),
+  } as any;
   const arkveil = {
     buildPermissionRequest: vi.fn(async () => ({
       actionCode: "orders:read",
@@ -62,13 +64,40 @@ describe("PermissionPointGuard — denial reasons (built output)", () => {
       ForbiddenException,
     );
     expect(warn).toHaveBeenCalledWith(
-      "[Arkveil] Access denied to action orders:read",
+      "[Arkveil] Access denied to action orders:read by policy.",
     );
+  });
+
+  it("logs a denial in a mode other than NORMAL and still throws 403", async () => {
+    const warn = vi
+      .spyOn(Logger.prototype, "warn")
+      .mockImplementation(() => {});
+    const error = vi
+      .spyOn(Logger.prototype, "error")
+      .mockImplementation(() => {});
+    const guard = guardWith({ granted: false, mode: "MIRROR_STALE" });
+
+    await expect(guard.canActivate(httpContext({}))).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    expect(warn).toHaveBeenCalledWith(
+      "[Arkveil] Access denied to action orders:read in mode MIRROR_STALE. The server either evaluated the policies it last received or denied without evaluating them.",
+    );
+    expect(error).not.toHaveBeenCalled();
   });
 
   it("lets a grant through", async () => {
     const guard = guardWith({ granted: true, mode: "NORMAL" });
 
     await expect(guard.canActivate(httpContext({}))).resolves.toBe(true);
+  });
+
+  it("lets nothing through but granted === true", async () => {
+    vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
+    const guard = guardWith({ granted: "true", mode: "NORMAL" });
+
+    await expect(guard.canActivate(httpContext({}))).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
   });
 });

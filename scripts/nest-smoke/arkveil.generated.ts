@@ -1,6 +1,6 @@
 // Stand-in for `arkveil generate typescript` output: the shape the CLI emits,
 // reduced to what the walkthrough needs.
-export type ArkveilCodes = "invoices:edit" | "invoices:view";
+export type ArkveilCodes = "invoices:edit" | "invoices:issue" | "invoices:view";
 
 export interface ArkveilUserAttributes {
   id?: string;

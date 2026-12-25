@@ -447,7 +447,9 @@ describe("buildWriteChecks — the timing contract", () => {
 
     expect(result.resultSql).toBeUndefined();
     expect(logger.error).toHaveBeenCalledWith(
-      expect.stringContaining("no phase for"),
+      expect.stringContaining(
+        "DELETE returned an unexpected resultSql. The SDK ignored it.",
+      ),
     );
   });
 

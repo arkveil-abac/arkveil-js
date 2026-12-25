@@ -1,7 +1,7 @@
 {
   "name": "@arkveil/node",
   "version": "0.3.0",
-  "description": "Node.js SDK for Arkveil — permission middleware for Express, Fastify, and other HTTP frameworks.",
+  "description": "Node.js SDK for Arkveil — permission middleware for Express and the Node.js HTTP server.",
   "keywords": [
     "arkveil",
     "abac",
@@ -11,7 +11,6 @@
     "rbac",
     "security",
     "express",
-    "fastify",
     "middleware",
     "node"
   ],
@@ -56,6 +55,7 @@
   },
   "devDependencies": {
     "@types/node": "^22",
+    "express": "^5.2.1",
     "tsup": "^8.5.1",
     "typescript": "^5",
     "vitest": "^2.1.9"

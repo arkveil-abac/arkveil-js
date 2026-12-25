@@ -15,8 +15,7 @@ const app = express();
 // augmented in `arkveil.generated.ts`.
 const arkveil = new Arkveil<ArkveilCodes>({
   serviceUrl: "https://api.arkveil.com",
-  apiKey:
-    "akv_pJ66aXcd20vmUj1b8HGkFyyw_o_ilgJKJMna-dp0YP8Io78QVs_8RbFBwN8DXBQeeWbc",
+  apiKey: process.env.ARKVEIL_API_KEY ?? "",
   getUserAttributes: () => ({
     // `role` is constrained to "admin" | "editor" | "viewer" by the registry.
     role: "admin",
@@ -34,7 +33,7 @@ const arkveil = new Arkveil<ArkveilCodes>({
 
 app.post(
   "/api/articles/delete",
-  arkveil.permissionPoint("content-service.article-delete"),
+  arkveil.permissionPoint("content-service:article-delete"),
   (req: any, res: any) => {
     res.json({
       success: true,
@@ -45,7 +44,7 @@ app.post(
 
 app.post(
   "/api/users/create",
-  arkveil.permissionPoint("user-service.user-create"),
+  arkveil.permissionPoint("user-service:user-create"),
   async (req: any, res: any) => {
     // Your handler logic here
     res.json({
@@ -57,7 +56,7 @@ app.post(
 
 app.post(
   "/api/users/ban",
-  arkveil.permissionPoint("UserService.banUser"),
+  arkveil.permissionPoint("UserService:banUser"),
   async (req: any, res: any) => {
     // Your handler logic here
     res.json({
@@ -70,8 +69,8 @@ app.post(
 // Type-safety check: an unregistered code is a compile-time error. The
 // `@ts-expect-error` itself fails the build if the code were ever accepted,
 // which keeps this guarantee honest.
-// @ts-expect-error "billing.refund" is not one of the generated ArkveilCodes
-arkveil.permissionPoint("billing.refund");
+// @ts-expect-error "billing:refund" is not one of the generated ArkveilCodes
+arkveil.permissionPoint("billing:refund");
 
 // Same guarantee for attributes: an unknown `role` is a compile-time error.
 new Arkveil<ArkveilCodes>({
