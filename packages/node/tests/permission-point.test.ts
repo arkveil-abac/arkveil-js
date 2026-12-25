@@ -76,6 +76,26 @@ describe("permissionPoint middleware", () => {
     expect(logger.warn).not.toHaveBeenCalled();
   });
 
+  it("calls next only for granted === true", async () => {
+    const client = makeClient(makeLogger());
+    vi.spyOn(client, "checkPermission").mockResolvedValue({
+      granted: "true" as any,
+      mode: "NORMAL",
+    });
+    const next = vi.fn();
+    const res = expressResponse();
+
+    const result = await client.permissionPoint("orders:read")(
+      { user: { id: "u-1" } },
+      res,
+      next,
+    );
+
+    expect(result).toBe(false);
+    expect(next).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(403);
+  });
+
   it("hands a reasoned denial to onDenied with the reason and logs it distinctly", async () => {
     stubCheck({
       granted: false,
@@ -120,7 +140,7 @@ describe("permissionPoint middleware", () => {
       undefined,
     );
     expect(logger.warn).toHaveBeenCalledWith(
-      "[Arkveil] Access denied to action orders:read",
+      "[Arkveil] Access denied to action orders:read by policy.",
     );
   });
 

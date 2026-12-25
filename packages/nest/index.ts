@@ -12,6 +12,7 @@ export type {
   ArkveilUserRegistry,
   ArkveilContext,
   ArkveilContextRegistry,
+  PermissionPointOptions,
 } from "arkveil";
 export {
   normalizeDatasetCode,

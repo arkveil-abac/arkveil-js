@@ -8,10 +8,24 @@ import {
   Logger,
 } from "@nestjs/common";
 import { Reflector } from "@nestjs/core";
-import { Arkveil, type ArkveilCode } from "arkveil";
+import {
+  Arkveil,
+  MODE_UNAVAILABLE,
+  type PermissionCheckResponse,
+  type PermissionPointOptions,
+} from "arkveil";
 import { getRequestFromContext } from "../utils/get-request-from-context";
 
 export const PERMISSION_POINT_KEY = "arkveil:permission-point";
+
+/**
+ * One decorator's value: the code and the extractor travel together, so a
+ * method's decorator never takes the extractor of its class.
+ */
+export type PermissionPointMetadata = {
+  code: string;
+  options?: PermissionPointOptions;
+};
 
 @Injectable()
 export class PermissionPointGuard implements CanActivate {
@@ -26,38 +40,32 @@ export class PermissionPointGuard implements CanActivate {
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
-    const code = this.reflector.getAllAndOverride<ArkveilCode>(
-      PERMISSION_POINT_KEY,
-      [context.getHandler(), context.getClass()],
-    );
+    const point = this.reflector.getAllAndOverride<
+      PermissionPointMetadata | undefined
+    >(PERMISSION_POINT_KEY, [context.getHandler(), context.getClass()]);
 
     // If no permission point is set, deny access
-    if (!code) {
+    if (!point) {
       this.logger.warn("[Arkveil] No permission point set for handler");
       throw new ForbiddenException(
         "Permission point is required for permission check",
       );
     }
 
+    const { code, options } = point;
     const request = await getRequestFromContext(context);
 
     try {
       const permissionRequest = await this.arkveil.buildPermissionRequest(
         code,
         request,
+        options,
       );
 
       const result = await this.arkveil.checkPermission(permissionRequest);
 
-      if (!result.granted) {
-        if (result.reason) {
-          this.logger.warn(
-            `[Arkveil] Access denied to action ${code} with reason ${result.reason}: ` +
-              "the evaluation was degraded — not an ordinary policy deny (compare against the exported reason constants).",
-          );
-        } else {
-          this.logger.warn(`[Arkveil] Access denied to action ${code}`);
-        }
+      if (result.granted !== true) {
+        this.logger.warn(deniedLine(code, result));
         throw new ForbiddenException(
           "You do not have permission to perform this action",
         );
@@ -76,4 +84,31 @@ export class PermissionPointGuard implements CanActivate {
       throw new ForbiddenException("Permission check failed. Access denied.");
     }
   }
+}
+
+/**
+ * The warning for a denial. A check that did not complete, a denial with a
+ * reason, a denial by policy (an evaluated decision answers `mode: "NORMAL"`)
+ * and a denial served in any other mode each have their own line.
+ */
+function deniedLine(code: string, result: PermissionCheckResponse): string {
+  if (result.mode === MODE_UNAVAILABLE) {
+    return (
+      `[Arkveil] Access denied to action ${code} because the permission check did not complete ` +
+      `(mode ${MODE_UNAVAILABLE}). No policy decision was available.`
+    );
+  }
+  if (result.reason) {
+    return (
+      `[Arkveil] Access denied to action ${code} with reason ${result.reason}: ` +
+      "the evaluation was degraded — not an ordinary policy deny (compare against the exported reason constants)."
+    );
+  }
+  if (result.mode === "NORMAL") {
+    return `[Arkveil] Access denied to action ${code} by policy.`;
+  }
+  return (
+    `[Arkveil] Access denied to action ${code} in mode ${result.mode}. ` +
+    "The server either evaluated the policies it last received or denied without evaluating them."
+  );
 }

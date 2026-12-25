@@ -13,6 +13,7 @@ export {
   type ArkveilContextRegistry,
   type PermissionCheckRequest,
   type PermissionCheckResponse,
+  type PermissionPointOptions,
 } from "./arkveil";
 
 export {

@@ -9,6 +9,7 @@ export type {
   ArkveilContextRegistry,
   PermissionCheckRequest,
   PermissionCheckResponse,
+  PermissionPointOptions,
 } from "arkveil";
 export {
   normalizeDatasetCode,

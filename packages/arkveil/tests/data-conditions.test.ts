@@ -59,6 +59,15 @@ describe("substituteIds", () => {
     expect(substituteIds(template, ["O'Brien"])).toContain(`IN ('O''Brien')`);
   });
 
+  it.each(["a$$b", "a$&b", "a$`b", "a$'b", "$1"])(
+    "keeps the dollar signs of the id %s",
+    (id) => {
+      expect(substituteIds(template, [id])).toContain(
+        `IN ('${id.split("'").join("''")}')`,
+      );
+    },
+  );
+
   it("rejects an empty id list (an empty IN () is not valid SQL)", () => {
     expect(() => substituteIds(template, [])).toThrowError(/at least one id/);
   });
@@ -208,6 +217,8 @@ describe("applyWriteChecksContract", () => {
     });
 
     expect(response).toEqual({ touchSql: "SELECT a()", mode: "NORMAL" });
-    expect(violation).toMatch(/no phase for/);
+    expect(violation).toBe(
+      "DELETE returned an unexpected resultSql. The SDK ignored it",
+    );
   });
 });
