@@ -195,3 +195,62 @@ describe("PermissionPointGuard: three causes, three sets of lines (built output)
     ]);
   });
 });
+
+const NUMBER = "5b0e6a52-8d0e-4f0b-9a3e-2b1c7d9e4f10";
+
+describe("PermissionPointGuard: the number of the decision in the line of a denial (built output)", () => {
+  it.each([
+    [
+      "by policy",
+      { mode: "NORMAL" },
+      "warn [Arkveil] Access denied to action invoices:edit by policy.",
+    ],
+    [
+      "with a reason",
+      { mode: "NORMAL", reason: "DATASOURCE_ERROR" },
+      "warn [Arkveil] Access denied to action invoices:edit with reason DATASOURCE_ERROR: the evaluation was degraded — not an ordinary policy deny (compare against the exported reason constants).",
+    ],
+    [
+      "in another mode",
+      { mode: "MIRROR_STALE" },
+      "warn [Arkveil] Access denied to action invoices:edit in mode MIRROR_STALE. The server either evaluated the policies it last received or denied without evaluating them.",
+    ],
+  ])("ends the line of a denial %s", async (_label, answered, line) => {
+    const denied = { granted: false, ...answered };
+
+    const without = await linesFor(async () => json(denied));
+    const numbered = await linesFor(async () =>
+      json({ ...denied, decisionId: NUMBER }),
+    );
+
+    expect(without.at(-1)).toBe(line);
+    expect(numbered.at(-1)).toBe(`${line} Decision ${NUMBER}.`);
+    expect(numbered.slice(0, -1)).toEqual(without.slice(0, -1));
+  });
+
+  it("leaves out a number that is no string", async () => {
+    expect(
+      await linesFor(
+        async () =>
+          json({ granted: false, mode: "NORMAL", decisionId: ["probe-key"] }),
+        "probe-key",
+        "probe-key",
+      ),
+    ).toEqual([
+      "warn [Arkveil] Access denied to action invoices:edit by policy.",
+    ]);
+  });
+
+  it("shows no key in it", async () => {
+    expect(
+      await linesFor(
+        async () =>
+          json({ granted: false, mode: "NORMAL", decisionId: "probe-key" }),
+        "probe-key",
+        "probe-key",
+      ),
+    ).toEqual([
+      "warn [Arkveil] Access denied to action invoices:edit by policy. Decision [apiKey].",
+    ]);
+  });
+});

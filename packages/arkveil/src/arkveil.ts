@@ -212,6 +212,17 @@ export interface PermissionCheckResponse {
    * diagnostics.
    */
   mode: string;
+  /**
+   * The revision of the model that decided. Absent from Arkveil Cloud and from
+   * a runtime without a model. Compare it only between answers of one runtime.
+   */
+  revision?: number;
+  /**
+   * The number of this decision. The log of the server has it too. Write it
+   * into your log beside what you then did. Absent from an older server and
+   * when the SDK itself denied.
+   */
+  decisionId?: string;
 }
 
 export class Arkveil<
@@ -399,7 +410,7 @@ export class Arkveil<
         reason: CONTRACT_VIOLATION,
       };
     }
-    this.reportReason("Read condition", datasetCode, data.reason);
+    this.reportReason("Read condition", datasetCode, data);
     this.flagDegradedMode(
       "read condition",
       `dataset ${datasetCode}`,
@@ -488,7 +499,7 @@ export class Arkveil<
         `[Arkveil] Write checks for dataset ${datasetCode} violate the contract: ${violation}.${denied}`,
       );
     }
-    this.reportReason("Write checks", datasetCode, response.reason);
+    this.reportReason("Write checks", datasetCode, response);
     this.flagDegradedMode(
       "write checks",
       `dataset ${datasetCode}`,
@@ -565,7 +576,7 @@ export class Arkveil<
         reason: CONTRACT_VIOLATION,
       };
     }
-    this.reportReason("Touch condition", datasetCode, data.reason);
+    this.reportReason("Touch condition", datasetCode, data);
     this.flagDegradedMode(
       "touch condition",
       `dataset ${datasetCode}`,
@@ -608,8 +619,9 @@ export class Arkveil<
    * cannot be sent as given, when `serviceUrl` is no http:// or https:// URL
    * or when `apiKey` cannot be sent. A line shows `serviceUrl` as its origin
    * and never shows `apiKey`. The SDK replaces the API key with `[apiKey]` in
-   * returned `mode` and `reason` strings. Its diagnostics use those same
-   * strings. This replacement leaves all other response fields unchanged. An
+   * returned `mode`, `reason` and `decisionId` strings. Its diagnostics use
+   * those same strings. This replacement leaves all other response fields
+   * unchanged. An
    * answer whose `mode` is no string, or whose `reason` is neither a string
    * nor null, is `CONTRACT_VIOLATION` once the member is named in a line.
    */
@@ -697,7 +709,11 @@ export class Arkveil<
       data = undefined;
     }
     if (typeof data === "object" && data !== null) {
-      const told = data as { mode?: unknown; reason?: unknown };
+      const told = data as {
+        mode?: unknown;
+        reason?: unknown;
+        decisionId?: unknown;
+      };
       const malformed =
         told.mode !== undefined && typeof told.mode !== "string"
           ? "mode"
@@ -716,6 +732,9 @@ export class Arkveil<
       if (typeof told.reason === "string") {
         told.reason = this.hideApiKey(told.reason);
       }
+      if (typeof told.decisionId === "string") {
+        told.decisionId = this.hideApiKey(told.decisionId);
+      }
     }
     return { status: answer.status, data };
   }
@@ -726,13 +745,14 @@ export class Arkveil<
    * `METADATA_MISSING` (the server found no usable dataset metadata) as an
    * error, `ATTRIBUTE_INCOMPATIBLE` (a value of the wrong type for its
    * schema) and any other reason, `EVALUATION_ERROR` among them, as a
-   * warning that names it.
+   * warning that names it. The error and the warning about any other reason
+   * name the decision to look for in the server log.
    * `CONTRACT_VIOLATION` is the SDK's own and logged where it is found.
    */
   private reportReason(
     operation: string,
     datasetCode: string,
-    reason: string | null | undefined,
+    { reason, decisionId }: { reason?: string | null; decisionId?: string },
   ): void {
     if (
       reason === undefined ||
@@ -743,15 +763,21 @@ export class Arkveil<
     }
     const subject = `[Arkveil] ${operation} for dataset ${datasetCode}`;
     if (reason === METADATA_MISSING) {
+      const number =
+        typeof decisionId === "string" ? ` Decision ${decisionId}.` : "";
       this.logger?.error(
-        `${subject} denied with reason ${METADATA_MISSING}. The server could not find usable dataset metadata. Check the dataset registration and the runtime mirror.`,
+        `${subject} denied with reason ${METADATA_MISSING}. The server could not find usable dataset metadata. Check the dataset registration and the runtime mirror.${number}`,
       );
     } else if (reason === ATTRIBUTE_INCOMPATIBLE) {
       this.logger?.warn(
         `${subject} reported ${ATTRIBUTE_INCOMPATIBLE}. An attribute value does not match its declared type. A condition that depends on it cannot grant access. Other conditions can still grant access. Fix the value or its schema.`,
       );
     } else {
-      this.logger?.warn(`${subject} reported ${reason}. Check the server log.`);
+      const place =
+        typeof decisionId === "string"
+          ? `the server log for decision ${decisionId}`
+          : "the server log";
+      this.logger?.warn(`${subject} reported ${reason}. Check ${place}.`);
     }
   }
 

@@ -175,6 +175,17 @@ export interface ReadConditionResponse {
    * ({@link CONTRACT_VIOLATION}). Apply the condition as returned either way.
    */
   reason?: string;
+  /**
+   * The revision of the model that decided. Absent from Arkveil Cloud and from
+   * a runtime without a model. Compare it only between answers of one runtime.
+   */
+  revision?: number;
+  /**
+   * The number of this decision. The log of the server has it too. Write it
+   * into your log beside what you then did. Absent from an older server and
+   * when the SDK itself denied.
+   */
+  decisionId?: string;
 }
 
 export interface TouchConditionRequest<
@@ -207,6 +218,10 @@ export interface TouchConditionResponse {
   mode: string;
   /** See {@link ReadConditionResponse.reason}. */
   reason?: string;
+  /** See {@link ReadConditionResponse.revision}. */
+  revision?: number;
+  /** See {@link ReadConditionResponse.decisionId}. */
+  decisionId?: string;
 }
 
 export interface WriteChecksRequest<
@@ -259,6 +274,10 @@ export interface WriteChecksResponse {
   mode: string;
   /** See {@link ReadConditionResponse.reason}. */
   reason?: string;
+  /** See {@link ReadConditionResponse.revision}. */
+  revision?: number;
+  /** See {@link ReadConditionResponse.decisionId}. */
+  decisionId?: string;
 }
 
 /**

@@ -785,6 +785,35 @@ describe("what the SDK prints about a request", () => {
     ]);
   });
 
+  it("replaces the key in the number of a decision", async () => {
+    answer(
+      JSON.stringify({
+        readCondition: '"owner" = 1',
+        mode: "NORMAL",
+        reason: "DATASOURCE_ERROR",
+        decisionId: "probe-key",
+      }),
+      200,
+      "OK",
+    );
+    const { lines, logger } = linesLogger("probe-key");
+
+    const read = await client(
+      logger,
+      undefined,
+      "probe-key",
+    ).buildReadCondition({
+      datasetCode: "billing.public.invoices",
+      user: {},
+      context: {},
+    });
+
+    expect(read.decisionId).toBe("[apiKey]");
+    expect(lines).toEqual([
+      "warn [Arkveil] Read condition for dataset billing.public.invoices reported DATASOURCE_ERROR. Check the server log for decision [apiKey].",
+    ]);
+  });
+
   it("replaces the key before the cut at 200 characters", async () => {
     answer(
       JSON.stringify({ detail: `${"x".repeat(195)}${API_KEY} and more` }),
@@ -1296,5 +1325,119 @@ describe("an answer whose mode or reason is not of the contract's type", () => {
 
     expect(result).toEqual(body);
     expect(lines).toEqual([]);
+  });
+});
+
+describe("the number of a decision", () => {
+  const NUMBER = "5b0e6a52-8d0e-4f0b-9a3e-2b1c7d9e4f10";
+  const asked = {
+    datasetCode: "billing.public.invoices",
+    user: { id: "u-42" },
+    context: {},
+  };
+  const calls = [
+    [
+      "Read condition",
+      { readCondition: "FALSE" },
+      (arkveil: Arkveil) => arkveil.buildReadCondition(asked),
+    ],
+    [
+      "Touch condition",
+      { touchCondition: "FALSE" },
+      (arkveil: Arkveil) =>
+        arkveil.buildTouchCondition({ ...asked, operation: "DELETE" }),
+    ],
+    [
+      "Write checks",
+      { touchSql: "SELECT FALSE" },
+      (arkveil: Arkveil) =>
+        arkveil.buildWriteChecks({
+          ...asked,
+          operation: "DELETE",
+          ids: ["inv-1"],
+        }),
+    ],
+  ] as const;
+
+  it.each(calls)(
+    "stands in the line that sends a person to the log: %s",
+    async (name, sql, call) => {
+      const body = {
+        ...sql,
+        mode: "NORMAL",
+        reason: "DATASOURCE_ERROR",
+        revision: 41,
+        decisionId: NUMBER,
+      };
+      answer(JSON.stringify(body), 200, "OK");
+      const { lines, logger } = linesLogger();
+
+      expect(await call(client(logger))).toEqual(body);
+      expect(lines).toEqual([
+        `warn [Arkveil] ${name} for dataset billing.public.invoices reported DATASOURCE_ERROR. Check the server log for decision ${NUMBER}.`,
+      ]);
+    },
+  );
+
+  it.each(calls)(
+    "stands in the line of a denial for a missing dataset: %s",
+    async (name, sql, call) => {
+      const line = `error [Arkveil] ${name} for dataset billing.public.invoices denied with reason METADATA_MISSING. The server could not find usable dataset metadata. Check the dataset registration and the runtime mirror.`;
+      for (const [decisionId, end] of [
+        [NUMBER, ` Decision ${NUMBER}.`],
+        [undefined, ""],
+        [null, ""],
+        [7, ""],
+      ] as const) {
+        const body = {
+          ...sql,
+          mode: "NORMAL",
+          reason: "METADATA_MISSING",
+          decisionId,
+        };
+        answer(JSON.stringify(body), 200, "OK");
+        const { lines, logger } = linesLogger();
+
+        expect(await call(client(logger))).toEqual(body);
+        expect(lines).toEqual([line + end]);
+      }
+    },
+  );
+
+  it.each(calls)(
+    "is not looked for when the answer has none: %s",
+    async (name, sql, call) => {
+      for (const decisionId of [undefined, null, 7]) {
+        const body = {
+          ...sql,
+          mode: "NORMAL",
+          reason: "DATASOURCE_ERROR",
+          decisionId,
+        };
+        answer(JSON.stringify(body), 200, "OK");
+        const { lines, logger } = linesLogger();
+
+        expect(await call(client(logger))).toEqual(body);
+        expect(lines).toEqual([
+          `warn [Arkveil] ${name} for dataset billing.public.invoices reported DATASOURCE_ERROR. Check the server log.`,
+        ]);
+      }
+    },
+  );
+
+  it("does not stand in an answer that the SDK made itself", async () => {
+    answer(
+      JSON.stringify({ mode: "NORMAL", revision: 41, decisionId: NUMBER }),
+      200,
+      "OK",
+    );
+    const { logger } = linesLogger();
+
+    for (const [, , call] of calls) {
+      const made = await call(client(logger));
+      expect(made.reason).toBe("CONTRACT_VIOLATION");
+      expect(made).not.toHaveProperty("decisionId");
+      expect(made).not.toHaveProperty("revision");
+    }
   });
 });
