@@ -1,10 +1,13 @@
 import type { Logger } from "./types/logger";
 import { fetchWithRetry, type Answer } from "./utils/fetch-with-retry";
 import {
+  applyTouchConditionContract,
   applyWriteChecksContract,
   assertTouchOperation,
   CONTRACT_VIOLATION,
   DENY_CONDITION,
+  DENY_SQL,
+  denyTouchCondition,
   denyWriteChecks,
   METADATA_MISSING,
   ATTRIBUTE_INCOMPATIBLE,
@@ -213,10 +216,18 @@ export interface PermissionCheckResponse {
    */
   mode: string;
   /**
-   * The revision of the model that decided. Absent from Arkveil Cloud and from
-   * a runtime without a model. Compare it only between answers of one runtime.
+   * The revision of the model that decided. Absent from an older server and
+   * from a store without a model. Compare it only between answers with the
+   * same `store`.
    */
   revision?: number;
+  /**
+   * The store of the model that decided. Treat it as text. `revision` counts
+   * the changes of this store alone, so the two together name one model.
+   * Compare two answers with `sameModel`. Absent from an older server, from a
+   * store without a model, and when the SDK itself denied.
+   */
+  store?: string;
   /**
    * The number of this decision. The log of the server has it too. Write it
    * into your log beside what you then did. Absent from an older server and
@@ -521,10 +532,10 @@ export class Arkveil<
    * - `DELETE … WHERE <predicate> AND (<touchCondition>)` — complete; a
    *   delete has no result phase.
    * - `UPDATE … WHERE <predicate> AND (<touchCondition>) RETURNING <pk>`,
-   *   then `buildWriteChecks({ operation: "UPDATE", ids: <returned ids> })`
-   *   and execute **only** `resultSql`. Never run `touchSql` post-hoc: the
-   *   pre-state it checks no longer exists, so it would deny legitimate
-   *   updates. Deny ⇒ roll back.
+   *   then the `resultSql` of the same answer, filled with the returned ids by
+   *   `resolveUpdateResultSql`. Roll back unless it returns `true`. Both parts
+   *   come from one version of the model. Do not ask `buildWriteChecks` for
+   *   the second part: the model can change between two requests.
    *
    * `touchCondition: "FALSE"` is a normal response (an empty touch union ⇒
    * the statement affects zero rows), not an error. When the ids are known
@@ -532,10 +543,15 @@ export class Arkveil<
    * is the stricter promise.
    *
    * Fail-closed: transport failures and non-OK responses return
-   * `{ touchCondition: "FALSE", mode: "UNAVAILABLE" }`, and so does, without
-   * a call, what {@link checkPermission} refuses to send. With a logger
-   * configured, the SDK reports failures. A malformed `datasetCode` or an
-   * operation with no WHERE clause (`CREATE`) throws.
+   * `{ touchCondition: "FALSE", mode: "UNAVAILABLE" }`, for an `UPDATE` with
+   * `resultSql: "SELECT FALSE"`, and so does, without a call, what
+   * {@link checkPermission} refuses to send. With a logger configured, the
+   * SDK reports failures. The mode `UNAVAILABLE`, a `resultSql` that is
+   * `DENY_SQL` and a `FALSE` with a `reason` mean that Arkveil gave no
+   * decision: stop before the statement, or an outage reads as "nothing to
+   * do". A malformed `datasetCode` or an operation with no WHERE clause
+   * (`CREATE`) throws. So does an `UPDATE` answer without `resultSql`, which
+   * an older server sends.
    */
   public async buildTouchCondition(
     request: TouchConditionRequest<TUser, TContext>,
@@ -555,34 +571,38 @@ export class Arkveil<
       `[Arkveil] Touch condition request for dataset ${datasetCode}`,
     );
     if (data === undefined) {
-      return { touchCondition: DENY_CONDITION, mode: MODE_UNAVAILABLE };
+      return denyTouchCondition(operation, MODE_UNAVAILABLE);
     }
     if (data === CONTRACT_VIOLATION) {
-      return {
-        touchCondition: DENY_CONDITION,
-        mode: MODE_UNAVAILABLE,
-        reason: CONTRACT_VIOLATION,
-      };
+      return denyTouchCondition(
+        operation,
+        MODE_UNAVAILABLE,
+        CONTRACT_VIOLATION,
+      );
     }
 
-    if (typeof data.touchCondition !== "string") {
+    const { response, violation } = applyTouchConditionContract(
+      operation,
+      datasetCode,
+      data,
+    );
+    if (violation) {
+      const denied =
+        response.resultSql === DENY_SQL ||
+        response.reason === CONTRACT_VIOLATION
+          ? " Denying rather than proceeding unchecked."
+          : "";
       this.logger?.error(
-        `[Arkveil] Touch condition for dataset ${datasetCode} violates the contract: ` +
-          "the response is missing touchCondition. Denying rather than proceeding unchecked.",
+        `[Arkveil] Touch condition for dataset ${datasetCode} violates the contract: ${violation}.${denied}`,
       );
-      return {
-        touchCondition: DENY_CONDITION,
-        mode: data.mode ?? MODE_UNAVAILABLE,
-        reason: CONTRACT_VIOLATION,
-      };
     }
-    this.reportReason("Touch condition", datasetCode, data);
+    this.reportReason("Touch condition", datasetCode, response);
     this.flagDegradedMode(
       "touch condition",
       `dataset ${datasetCode}`,
-      data.mode,
+      response.mode,
     );
-    return data;
+    return response;
   }
 
   /**

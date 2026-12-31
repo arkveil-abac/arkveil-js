@@ -4,6 +4,7 @@ import {
   applyWriteChecksContract,
   prepareWriteChecksIds,
   resolveCreateResultSql,
+  resolveUpdateResultSql,
   substituteIds,
   CONTRACT_VIOLATION,
   DENY_SQL,
@@ -351,7 +352,7 @@ describe("the lines of the write checks", () => {
           context: {},
           operation: "UPDATE",
         }),
-      { touchCondition: "FALSE" },
+      { touchCondition: "FALSE", resultSql: DENY_SQL },
       "Touch condition",
     ],
   ])(
@@ -448,6 +449,74 @@ describe("the lines of the write checks", () => {
     expect(lines).toEqual([
       "error [Arkveil] Write checks for dataset billing.public.pages violate the contract: UPDATE response is missing resultSql. Denying rather than proceeding unchecked.",
     ]);
+  });
+});
+
+describe("the ids of a bulk UPDATE", () => {
+  it.each([
+    [
+      "a UUID",
+      ["3f2a9c1e-7b4d-4e8a-9f10-2c3d4e5f6a7b"],
+      "'3f2a9c1e-7b4d-4e8a-9f10-2c3d4e5f6a7b'",
+    ],
+    ["a large number as text", ["9007199254740993"], "'9007199254740993'"],
+    ["bigints and numbers", [9007199254740993n, 7], "'9007199254740993', '7'"],
+    ["a quote", ["O'Brien"], "'O''Brien'"],
+    ["a backslash", ["a\\' OR TRUE --"], "'a\\'' OR TRUE --'"],
+    ["dollar signs", ["$1", "$$", "$&", "$'"], "'$1', '$$', '$&', '$'''"],
+    ["the text of the template", ["{{ids}}", 1], "'{{ids}}', '1'"],
+  ])("take %s as it is", (_label, ids, literals) => {
+    const { head, tail } = parts(template);
+
+    expect(resolveUpdateResultSql({ resultSql: template }, ids)).toBe(
+      head + literals + tail,
+    );
+  });
+
+  function parts(sql: string) {
+    const [head, tail] = sql.split(IDS_PLACEHOLDER);
+    return { head: head!, tail: tail! };
+  }
+
+  it.each([
+    ["no check", undefined],
+    ["a denial", DENY_SQL],
+    ["two templates", twoTemplates],
+  ])("give a denial for %s", (_label, resultSql) => {
+    expect(resolveUpdateResultSql({ resultSql }, [keyAsCode])).toBe(DENY_SQL);
+    expect(resolveUpdateResultSql({ resultSql }, ["{{ids}}"])).toBe(DENY_SQL);
+  });
+
+  it("are looked at before the answer", () => {
+    expect(() =>
+      resolveUpdateResultSql({ resultSql: DENY_SQL }, [1, undefined as any]),
+    ).toThrowError(E6(1, "undefined"));
+    expect(() =>
+      resolveUpdateResultSql({ resultSql: template }, [2 ** 53]),
+    ).toThrowError(E7(0, "9007199254740992"));
+  });
+
+  it("must be there", () => {
+    expect(() =>
+      resolveUpdateResultSql({ resultSql: template }, []),
+    ).toThrowError(
+      new Error(
+        "resolveUpdateResultSql requires the ids of at least one updated row. An UPDATE that changed no row has nothing to check, so skip the check.",
+      ),
+    );
+  });
+
+  it("have a message that names both users of the template", () => {
+    expect(() => substituteIds(DENY_SQL, [1])).toThrowError(
+      new Error(
+        "sql contains no {{ids}} placeholder — it is only present on the resultSql of a CREATE or of a bulk UPDATE.",
+      ),
+    );
+    expect(() => substituteIds(twoTemplates, [1])).toThrowError(
+      new Error(
+        "sql contains 2 {{ids}} templates — a resultSql carries exactly one.",
+      ),
+    );
   });
 });
 

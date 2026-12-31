@@ -1441,3 +1441,91 @@ describe("the number of a decision", () => {
     }
   });
 });
+
+describe("the lines of a bulk UPDATE", () => {
+  const X2 = (count: number) =>
+    `error [Arkveil] Touch condition for dataset billing.public.invoices violates the contract: UPDATE resultSql contains ${count} {{ids}} templates. It must contain exactly one. Denying rather than proceeding unchecked.`;
+
+  async function linesOf(body: object, operation: "UPDATE" | "DELETE") {
+    answer(JSON.stringify({ mode: "NORMAL", ...body }), 200, "OK");
+    const { lines, logger } = linesLogger();
+    const result = await client(logger).buildTouchCondition({
+      datasetCode: "billing.public.invoices",
+      user: {},
+      context: {},
+      operation,
+    });
+    return { lines, result };
+  }
+
+  it("name a check without a template and without a reason", async () => {
+    const { lines, result } = await linesOf(
+      { touchCondition: "TRUE", resultSql: "SELECT TRUE" },
+      "UPDATE",
+    );
+
+    expect(lines).toEqual([X2(0)]);
+    expect(result.reason).toBe("CONTRACT_VIOLATION");
+  });
+
+  it("name a check with two templates, and the server's reason as before", async () => {
+    const { lines, result } = await linesOf(
+      {
+        touchCondition: "TRUE",
+        resultSql: "SELECT ok({{ids}}, {{ids}})",
+        reason: "EVALUATION_ERROR",
+      },
+      "UPDATE",
+    );
+
+    expect(lines).toEqual([
+      X2(2),
+      "warn [Arkveil] Touch condition for dataset billing.public.invoices reported EVALUATION_ERROR. Check the server log.",
+    ]);
+    expect(result).toEqual({
+      touchCondition: "FALSE",
+      resultSql: "SELECT FALSE",
+      mode: "NORMAL",
+      reason: "EVALUATION_ERROR",
+    });
+  });
+
+  it("do not call the server's own denial a violation", async () => {
+    const { lines } = await linesOf(
+      {
+        touchCondition: "FALSE",
+        resultSql: "SELECT FALSE",
+        mode: "MIRROR_STALE",
+        reason: "MIRROR_STALE",
+      },
+      "UPDATE",
+    );
+
+    expect(lines).toEqual([
+      "warn [Arkveil] Touch condition for dataset billing.public.invoices reported MIRROR_STALE. Check the server log.",
+      'warn [Arkveil] touch condition for dataset billing.public.invoices served in degraded mode "MIRROR_STALE".',
+    ]);
+  });
+
+  it("name a check that a DELETE has no use for, without a word of a denial", async () => {
+    const { lines, result } = await linesOf(
+      { touchCondition: "TRUE", resultSql: "SELECT ok({{ids}})" },
+      "DELETE",
+    );
+
+    expect(lines).toEqual([
+      "error [Arkveil] Touch condition for dataset billing.public.invoices violates the contract: DELETE returned an unexpected resultSql. The SDK ignored it.",
+    ]);
+    expect(result).toEqual({ touchCondition: "TRUE", mode: "NORMAL" });
+  });
+
+  it("stay as they are when the condition is missing", async () => {
+    for (const operation of ["UPDATE", "DELETE"] as const) {
+      const { lines } = await linesOf({}, operation);
+
+      expect(lines).toEqual([
+        "error [Arkveil] Touch condition for dataset billing.public.invoices violates the contract: the response is missing touchCondition. Denying rather than proceeding unchecked.",
+      ]);
+    }
+  });
+});

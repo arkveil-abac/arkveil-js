@@ -20,6 +20,8 @@ export {
   normalizeDatasetCode,
   substituteIds,
   resolveCreateResultSql,
+  resolveUpdateResultSql,
+  sameModel,
   IDS_PLACEHOLDER,
   DENY_SQL,
   DENY_CONDITION,

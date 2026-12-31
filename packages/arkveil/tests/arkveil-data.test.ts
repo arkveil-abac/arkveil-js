@@ -24,6 +24,9 @@ function makeClient(logger: Logger) {
   });
 }
 
+const resultCheck =
+  'SELECT (NOT EXISTS (SELECT 1 FROM "public"."payments" WHERE ((NOT COALESCE(TRUE, FALSE)) AND "public"."payments"."id" IN ({{ids}}))))';
+
 afterEach(() => {
   vi.unstubAllGlobals();
 });
@@ -699,7 +702,11 @@ describe("buildWriteChecks — fail-closed", () => {
 describe("buildTouchCondition", () => {
   it("posts the operation and alias to /abac/conditions/touch", async () => {
     const fetchMock = vi.fn(async () =>
-      jsonResponse({ touchCondition: `"p"."owner_id" = 'u1'`, mode: "NORMAL" }),
+      jsonResponse({
+        touchCondition: `"p"."owner_id" = 'u1'`,
+        resultSql: resultCheck,
+        mode: "NORMAL",
+      }),
     );
     vi.stubGlobal("fetch", fetchMock);
 
@@ -724,6 +731,33 @@ describe("buildTouchCondition", () => {
       alias: "p",
     });
     expect(result.touchCondition).toBe(`"p"."owner_id" = 'u1'`);
+    expect(result.resultSql).toBe(resultCheck);
+  });
+
+  it("throws for an UPDATE whose answer has no check of the changed rows", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          touchCondition: "TRUE",
+          mode: "NORMAL",
+          reason: "ATTRIBUTE_INCOMPATIBLE",
+        }),
+      ),
+    );
+
+    await expect(
+      makeClient(makeLogger()).buildTouchCondition({
+        datasetCode: " Billing.Public.PAYMENTS ",
+        user: {},
+        context: {},
+        operation: "UPDATE",
+      }),
+    ).rejects.toThrowError(
+      new Error(
+        "The answer for a bulk UPDATE of billing.public.payments has no resultSql, the check of the changed rows. The server is older than this SDK. Upgrade it, or select the ids first and call buildWriteChecks.",
+      ),
+    );
   });
 
   it("rejects CREATE — there is no WHERE clause to compose into", async () => {
@@ -775,7 +809,11 @@ describe("buildTouchCondition", () => {
       operation: "UPDATE",
     });
 
-    expect(result).toEqual({ touchCondition: "FALSE", mode: "UNAVAILABLE" });
+    expect(result).toEqual({
+      touchCondition: "FALSE",
+      resultSql: "SELECT FALSE",
+      mode: "UNAVAILABLE",
+    });
     expect(logger.error).toHaveBeenCalled();
   });
 
@@ -794,6 +832,7 @@ describe("buildTouchCondition", () => {
 
     expect(result).toEqual({
       touchCondition: "FALSE",
+      resultSql: "SELECT FALSE",
       mode: "NORMAL",
       reason: "CONTRACT_VIOLATION",
     });
@@ -901,6 +940,7 @@ describe("reason ATTRIBUTE_INCOMPATIBLE — a payload value of the wrong type", 
       vi.fn(async () =>
         jsonResponse({
           touchCondition: `"t"."status" = 'draft'`,
+          resultSql: resultCheck,
           mode: "NORMAL",
           reason: "ATTRIBUTE_INCOMPATIBLE",
         }),
@@ -917,6 +957,7 @@ describe("reason ATTRIBUTE_INCOMPATIBLE — a payload value of the wrong type", 
 
     expect(result).toEqual({
       touchCondition: `"t"."status" = 'draft'`,
+      resultSql: resultCheck,
       mode: "NORMAL",
       reason: "ATTRIBUTE_INCOMPATIBLE",
     });

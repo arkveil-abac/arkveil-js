@@ -80,12 +80,13 @@ const WRITE_OPERATIONS: readonly WriteOperation[] = [
 const TOUCH_OPERATIONS: readonly TouchOperation[] = ["UPDATE", "DELETE"];
 
 /**
- * The literal placeholder present in a CREATE `resultSql` — the only response
- * that carries one, because the ids of the inserted rows exist only after the
- * insert and so cannot be inlined server-side. Substitute it with
- * {@link substituteIds} (or {@link resolveCreateResultSql}) before executing.
- * `UPDATE`/`DELETE` checks are rendered over the ids sent in the request, so
- * a placeholder in one of those is a contract violation.
+ * The literal placeholder present in the `resultSql` of a CREATE and of a bulk
+ * UPDATE ({@link TouchConditionResponse.resultSql}), because the ids of these
+ * rows exist only after the statement and so cannot be inlined server-side.
+ * Fill it with {@link resolveCreateResultSql} or {@link resolveUpdateResultSql}
+ * before executing. Both use {@link substituteIds}. The `UPDATE`/`DELETE`
+ * checks of `buildWriteChecks` are rendered over the ids sent in the request,
+ * so a placeholder in one of those is a contract violation.
  */
 export const IDS_PLACEHOLDER = "{{ids}}";
 
@@ -176,10 +177,18 @@ export interface ReadConditionResponse {
    */
   reason?: string;
   /**
-   * The revision of the model that decided. Absent from Arkveil Cloud and from
-   * a runtime without a model. Compare it only between answers of one runtime.
+   * The revision of the model that decided. Absent from an older server and
+   * from a store without a model. Compare it only between answers with the
+   * same `store`.
    */
   revision?: number;
+  /**
+   * The store of the model that decided. Treat it as text. `revision` counts
+   * the changes of this store alone, so the two together name one model.
+   * Compare two answers with {@link sameModel}. Absent from an older server,
+   * from a store without a model, and when the SDK itself denied.
+   */
+  store?: string;
   /**
    * The number of this decision. The log of the server has it too. Write it
    * into your log beside what you then did. Absent from an older server and
@@ -211,15 +220,27 @@ export interface TouchConditionResponse {
    * like a read condition — AND it into the bulk statement's WHERE clause.
    * Rows outside the subject's touch union are simply not touched; that
    * narrowing is deliberate and visible in the query. `FALSE` is a normal
-   * response (empty union ⇒ zero rows affected), not an error.
+   * response (empty union ⇒ zero rows affected), not an error. A `FALSE` with
+   * a {@link reason} is no decision: stop before the statement.
    */
   touchCondition: string;
+  /**
+   * The check of the changed rows, present for `UPDATE` and absent for
+   * `DELETE`. It comes from the same model as {@link touchCondition} and
+   * carries the {@link IDS_PLACEHOLDER} template. Fill it with
+   * {@link resolveUpdateResultSql}, run it after the UPDATE in the same
+   * transaction, and roll back unless it returns `true`. {@link DENY_SQL}
+   * here means that Arkveil gave no decision: stop before the UPDATE.
+   */
+  resultSql?: string;
   /** See {@link ReadConditionResponse.mode}. */
   mode: string;
   /** See {@link ReadConditionResponse.reason}. */
   reason?: string;
   /** See {@link ReadConditionResponse.revision}. */
   revision?: number;
+  /** See {@link ReadConditionResponse.store}. */
+  store?: string;
   /** See {@link ReadConditionResponse.decisionId}. */
   decisionId?: string;
 }
@@ -255,9 +276,9 @@ export interface WriteChecksResponse {
    * for `UPDATE` and `DELETE`, absent for `CREATE`. Run it **before** the
    * mutation statement, inside its transaction, and roll back on `false`.
    *
-   * Never run it after the fact — for a bulk update composed with
-   * {@link TouchConditionResponse.touchCondition}, the pre-state it checks no
-   * longer exists and it would deny legitimate updates.
+   * Never run it after the fact: the pre-state it checks no longer exists, so
+   * it would deny legitimate updates. A bulk update has its own check in
+   * {@link TouchConditionResponse.resultSql}.
    */
   touchSql?: string;
   /**
@@ -276,6 +297,8 @@ export interface WriteChecksResponse {
   reason?: string;
   /** See {@link ReadConditionResponse.revision}. */
   revision?: number;
+  /** See {@link ReadConditionResponse.store}. */
+  store?: string;
   /** See {@link ReadConditionResponse.decisionId}. */
   decisionId?: string;
 }
@@ -500,14 +523,110 @@ export function applyWriteChecksContract(
   };
 }
 
+/** The deny-everything touch response, shaped with the fields that the operation has. */
+export function denyTouchCondition(
+  operation: TouchOperation,
+  mode: string,
+  reason?: string,
+): TouchConditionResponse {
+  return {
+    touchCondition: DENY_CONDITION,
+    ...(operation === "UPDATE" ? { resultSql: DENY_SQL } : {}),
+    mode,
+    ...(reason !== undefined ? { reason } : {}),
+  };
+}
+
+/**
+ * Hold the touch response to the contract for the operation asked about. The
+ * `resultSql` of an `UPDATE` carries the `{{ids}}` template exactly once.
+ * Without a template and with a `reason` it is the server's own denial: both
+ * parts deny, with the server's `reason` and `mode`. Any other count is a
+ * violation, and both parts deny. A phase that `DELETE` does not have is
+ * dropped.
+ *
+ * @returns the response to hand back, and the violation to log (if any).
+ * @throws Error when an `UPDATE` answer has no `resultSql`. The server is
+ *   older than this SDK, and a denial would read as "nothing to do".
+ */
+export function applyTouchConditionContract(
+  operation: TouchOperation,
+  datasetCode: string,
+  response: TouchConditionResponse,
+): { response: TouchConditionResponse; violation?: string } {
+  const mode = response.mode ?? MODE_UNAVAILABLE;
+  if (typeof response.touchCondition !== "string") {
+    return {
+      response: denyTouchCondition(operation, mode, CONTRACT_VIOLATION),
+      violation: "the response is missing touchCondition",
+    };
+  }
+
+  if (operation === "DELETE") {
+    if (response.resultSql === undefined) return { response };
+    const { resultSql: _, ...trimmed } = response;
+    return {
+      response: trimmed,
+      violation: "DELETE returned an unexpected resultSql. The SDK ignored it",
+    };
+  }
+
+  if (typeof response.resultSql !== "string") {
+    throw new Error(
+      `The answer for a bulk UPDATE of ${datasetCode} has no resultSql, the check of the changed rows. ` +
+        "The server is older than this SDK. Upgrade it, or select the ids first and call buildWriteChecks.",
+    );
+  }
+  const templates = countTemplates(response.resultSql);
+  if (templates === 1) return { response };
+  if (templates === 0 && response.reason) {
+    return {
+      response: {
+        ...response,
+        touchCondition: DENY_CONDITION,
+        resultSql: DENY_SQL,
+      },
+    };
+  }
+  return {
+    response: denyTouchCondition(
+      operation,
+      mode,
+      response.reason || CONTRACT_VIOLATION,
+    ),
+    violation: `UPDATE resultSql contains ${templates} ${IDS_PLACEHOLDER} templates. It must contain exactly one`,
+  };
+}
+
+/**
+ * Whether two answers of Arkveil come from one version of the model. True only
+ * when both name a `store` and a `revision`, and both are equal. Use it where
+ * your code joins two answers, before you change or show a row by them. If it
+ * is false, ask for both again.
+ */
+export function sameModel(
+  a: { store?: string; revision?: number },
+  b: { store?: string; revision?: number },
+): boolean {
+  return (
+    typeof a.store === "string" &&
+    a.store !== "" &&
+    Number.isSafeInteger(a.revision) &&
+    a.revision! >= 0 &&
+    a.store === b.store &&
+    a.revision === b.revision
+  );
+}
+
 /**
  * Substitute the `{{ids}}` placeholder in a SQL template with the given
  * primary-key values, rendered as properly escaped SQL string literals
  * (PostgreSQL coerces them to the column's type).
  *
- * Only a `CREATE` `resultSql` carries the template — see
- * {@link resolveCreateResultSql}, which applies this helper and handles the
- * deny cases. `UPDATE`/`DELETE` checks arrive with their ids already inlined.
+ * The `resultSql` of a CREATE and of a bulk UPDATE carries the template — see
+ * {@link resolveCreateResultSql} and {@link resolveUpdateResultSql}, which
+ * apply this helper and handle the deny cases. The checks of
+ * `buildWriteChecks` for `UPDATE`/`DELETE` arrive with their ids inlined.
  *
  * @throws Error when `ids` is empty (an `IN ()` list is not valid SQL — with
  *   no rows touched there is nothing to check), when an id is not a
@@ -527,12 +646,12 @@ export function substituteIds(
   const templates = countTemplates(sql);
   if (templates === 0) {
     throw new Error(
-      `sql contains no ${IDS_PLACEHOLDER} placeholder — it is only present on a CREATE resultSql.`,
+      `sql contains no ${IDS_PLACEHOLDER} placeholder — it is only present on the resultSql of a CREATE or of a bulk UPDATE.`,
     );
   }
   if (templates > 1) {
     throw new Error(
-      `sql contains ${templates} ${IDS_PLACEHOLDER} templates — a CREATE resultSql carries exactly one.`,
+      `sql contains ${templates} ${IDS_PLACEHOLDER} templates — a resultSql carries exactly one.`,
     );
   }
   const literals = ids
@@ -569,10 +688,42 @@ export function resolveCreateResultSql(
         "an insert that produced no rows has nothing to authorize.",
     );
   }
-  assertIds(insertedIds);
-  const { resultSql } = response;
+  return fillResultSql(response, insertedIds);
+}
+
+/**
+ * Complete a bulk UPDATE: take the ids that `RETURNING` gave and render the
+ * executable check of the changed rows from the `resultSql` of the touch
+ * answer. Run the result after the UPDATE in the same transaction and roll
+ * back unless it returns `true`.
+ *
+ * Denies (returns {@link DENY_SQL}) whenever the response cannot be completed
+ * — no `resultSql` at all, or one without exactly one template.
+ *
+ * @throws Error when `updatedIds` is empty — an UPDATE that changed no row has
+ *   nothing to check — and when an id is not a string, a bigint or a safe
+ *   integer.
+ */
+export function resolveUpdateResultSql(
+  response: Pick<TouchConditionResponse, "resultSql">,
+  updatedIds: readonly WriteCheckId[],
+): string {
+  if (updatedIds.length === 0) {
+    throw new Error(
+      "resolveUpdateResultSql requires the ids of at least one updated row. " +
+        "An UPDATE that changed no row has nothing to check, so skip the check.",
+    );
+  }
+  return fillResultSql(response, updatedIds);
+}
+
+function fillResultSql(
+  { resultSql }: { resultSql?: string },
+  ids: readonly WriteCheckId[],
+): string {
+  assertIds(ids);
   if (typeof resultSql !== "string" || countTemplates(resultSql) !== 1) {
     return DENY_SQL;
   }
-  return substituteIds(resultSql, insertedIds);
+  return substituteIds(resultSql, ids);
 }

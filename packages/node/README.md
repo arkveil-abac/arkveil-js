@@ -185,10 +185,12 @@ The client inherits the core SDK's data-protection methods —
 `buildWriteChecks` (the pre-state `touchSql` / post-state `resultSql` checks
 to run inside a mutation's transaction, over the ids it targets), and
 `buildTouchCondition` (a condition to compose into a bulk `UPDATE`/`DELETE`'s
-WHERE clause) — plus the `resolveCreateResultSql` / `substituteIds` helpers.
+WHERE clause, for an `UPDATE` together with the check of the changed rows) —
+plus the helpers `resolveCreateResultSql`, `resolveUpdateResultSql`,
+`substituteIds` and `sameModel`.
 See the [`arkveil` core README](https://www.npmjs.com/package/arkveil) for the
 full contract: which check exists for CREATE/UPDATE/DELETE and when it runs,
-the two bulk recipes, and the fail-closed semantics.
+the bulk recipes, and the fail-closed semantics.
 
 ## License
 

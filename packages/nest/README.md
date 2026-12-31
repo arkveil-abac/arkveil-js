@@ -370,7 +370,8 @@ the data-protection methods — `buildReadCondition` (a SQL condition to AND
 into your SELECTs), `buildWriteChecks` (the pre-state `touchSql` / post-state
 `resultSql` checks to run inside a mutation's transaction, over the ids it
 targets), and `buildTouchCondition` (a condition to compose into a bulk
-`UPDATE`/`DELETE`'s WHERE clause):
+`UPDATE`/`DELETE`'s WHERE clause, for an `UPDATE` together with the check of
+the changed rows):
 
 ```typescript
 import { Injectable } from "@nestjs/common";
@@ -391,15 +392,18 @@ export class PaymentsService {
       context: {},
       alias: "p",
     });
-    return this.db.query(`SELECT * FROM payments p WHERE ${readCondition}`);
+    return this.db.query(
+      `SELECT * FROM public.payments p WHERE ${readCondition}`,
+    );
   }
 }
 ```
 
 See the [`arkveil` core README](https://www.npmjs.com/package/arkveil) for the
 full contract: which check exists for CREATE/UPDATE/DELETE and when it runs,
-the CREATE `{{ids}}` template helper (`resolveCreateResultSql`), the two bulk
-recipes, and the fail-closed semantics.
+the helpers that fill the `{{ids}}` template (`resolveCreateResultSql` and
+`resolveUpdateResultSql`), `sameModel` for two answers, the bulk recipes, and
+the fail-closed semantics.
 
 ## Best Practices
 
