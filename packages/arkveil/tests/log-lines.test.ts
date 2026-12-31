@@ -1529,3 +1529,71 @@ describe("the lines of a bulk UPDATE", () => {
     }
   });
 });
+
+describe("a client without a logger", () => {
+  const check = {
+    actionCode: "invoices:edit",
+    user: {},
+    context: {},
+  };
+
+  async function consoleOf(respond: () => Promise<Response>) {
+    vi.stubGlobal("fetch", vi.fn(respond));
+    const lines: string[] = [];
+    const spies = (["log", "info", "warn", "error"] as const).map((level) =>
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        lines.push(`${level} ${args.map(String).join(" ")}`);
+      }),
+    );
+    try {
+      const arkveil = new Arkveil({
+        serviceUrl: "http://localhost:8080",
+        apiKey: API_KEY,
+        retryAttempts: 1,
+      });
+      await arkveil.checkPermission(check);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    return lines;
+  }
+
+  it("writes a refused key to the console", async () => {
+    expect(
+      await consoleOf(
+        async () =>
+          new Response(JSON.stringify({ detail: "Invalid API key" }), {
+            status: 401,
+            statusText: "Unauthorized",
+          }),
+      ),
+    ).toEqual([
+      "error [Arkveil] Permission check for action invoices:edit failed. The server returned 401 Unauthorized: Invalid API key. Check apiKey.",
+    ]);
+  });
+
+  it("writes an unreachable server to the console", async () => {
+    expect(
+      await consoleOf(async () => {
+        throw new TypeError("fetch failed");
+      }),
+    ).toEqual([
+      "error [Arkveil] Permission check for action invoices:edit failed: cannot reach http://localhost:8080 (fetch failed).",
+    ]);
+  });
+
+  it("writes nothing for a denial, a reason or a degraded mode", async () => {
+    expect(
+      await consoleOf(
+        async () =>
+          new Response(
+            JSON.stringify({
+              granted: false,
+              mode: "MIRROR_STALE",
+              reason: "MIRROR_STALE",
+            }),
+          ),
+      ),
+    ).toEqual([]);
+  });
+});

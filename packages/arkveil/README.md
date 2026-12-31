@@ -135,7 +135,7 @@ stay `Record<string, any>`, so untyped usage keeps working.
 | `retryAttempts`        | `number`                                       | `3`     | Maximum number of attempts, including the first. Default 3.        |
 | `getUserAttributes`    | `(req) => user`                                | —       | Extract user attributes from a request                             |
 | `getContextAttributes` | `(req) => context`                             | —       | Extract context attributes from a request                          |
-| `logger`               | `Logger`                                       | —       | Custom logger instance                                             |
+| `logger`               | `Logger`                                       | —       | Gets every line of the SDK. See [Logging](#logging)                |
 | `onDenied`             | `(req, res, reason?) => void \| Promise<void>` | —       | The Node middleware calls this handler on denial.                  |
 
 ### `checkPermission(request)`
@@ -150,8 +150,8 @@ the attributes would not reach the server as given, when `serviceUrl` is no
 `http://` or `https://` URL, and when `apiKey` is missing or cannot be sent as
 an HTTP header. The SDK rejects non-finite numbers, invalid dates, promises
 and bigints. It also rejects containers such as `Map`, `Set` and
-`URLSearchParams` that would lose their contents in JSON. With a `logger`
-configured, the SDK reports each of these failures with its own error line.
+`URLSearchParams` that would lose their contents in JSON. The SDK logs
+each of these failures with its own error line.
 
 A denial can carry a `reason` that explains a problem during evaluation. The
 values are exported as constants:
@@ -166,11 +166,21 @@ values are exported as constants:
 
 A grant carries no `reason`. For a denial without a `reason`, check `mode`.
 `NORMAL` indicates a policy denial. `UNAVAILABLE` indicates a failed check. A
-stale or empty runtime mirror can also cause a denial without a reason. With a
-`logger` configured, the SDK warns about degraded server modes. It logs a
-failed check as an error.
+stale or empty runtime mirror can also cause a denial without a reason.
 `checkPermission` never calls `onDenied`: the Node middleware does, with the
 reason as its third argument. A denial stays a denial either way.
+
+### Logging
+
+Without a `logger`, the SDK writes its errors to the console: a refused API
+key, a server it cannot reach, a request it could not send, an answer it
+cannot use. A denial by policy is no error and writes nothing. In NestJS the
+same errors go to Nest's `Logger`. The NestJS guard also writes a warning
+there for each denial.
+
+Pass a `logger` to get every line. It adds warnings about degraded server
+modes, and in the Node middleware a line for each denial. `logger: console`
+works. To silence the SDK, pass a logger whose methods do nothing.
 
 ### Request attributes
 
@@ -193,7 +203,7 @@ Use the `request` option to pass the request attributes a permission point needs
 
 Formulas treat a missing attribute as null. For example, `request.discount is null or user.role = "manager"` grants access when `request.discount` is missing.
 
-Send every attribute the action's policies read. Read each attribute from the same place your handler does. Return a plain object with its own enumerable attributes. The SDK checks the result before sending it. JSON omits undefined properties and values available only through prototype getters. If the result cannot be sent as given, the SDK denies access. With a `logger` configured, it also logs an error.
+Send every attribute the action's policies read. Read each attribute from the same place your handler does. Return a plain object with its own enumerable attributes. The SDK checks the result before sending it. JSON omits undefined properties and values available only through prototype getters. If the result cannot be sent as given, the SDK denies access and logs an error.
 
 The SDK also checks the results of `getUserAttributes` and `getContextAttributes`. Return `{}` when there are no attributes and your attribute type allows it. At runtime, the SDK also treats `undefined` and `null` as empty results. A value with a `toJSON` method, such as a model of an ORM, is sent as its JSON form.
 
@@ -595,8 +605,8 @@ do not identify a model. `sameModel` returns `false` for either kind.
 
 - `reason: "METADATA_MISSING"` comes back with `SELECT FALSE` in every field
   the operation has. The server could not find usable dataset metadata. Check
-  the dataset registration and the runtime mirror. With a `logger` configured,
-  the SDK logs it as an error; compare against the exported `METADATA_MISSING`
+  the dataset registration and the runtime mirror. The SDK logs it as an
+  error; compare against the exported `METADATA_MISSING`
   constant to surface it.
 - A response missing a field its operation requires (an `UPDATE` with no
   `touchSql`, say), carrying an `{{ids}}` template where the ids should

@@ -1,4 +1,4 @@
-import type { Logger } from "./types/logger";
+import { FAILURES_TO_CONSOLE, type Logger } from "./types/logger";
 import { fetchWithRetry, type Answer } from "./utils/fetch-with-retry";
 import {
   applyTouchConditionContract,
@@ -129,6 +129,10 @@ export interface ArkveilParams<
   version?: "v1";
   timeout?: number;
   retryAttempts?: number;
+  /**
+   * Gets every line of the SDK. Without it the SDK writes its error lines to
+   * the console, and no line about a denial.
+   */
   logger?: Logger;
 
   getUserAttributes?: (req: any) => TUser | Promise<TUser>;
@@ -256,7 +260,7 @@ export class Arkveil<
     reason?: string,
   ) => void | Promise<void>;
 
-  protected logger?: Logger;
+  protected logger: Logger;
 
   constructor(params: ArkveilParams<TUser, TContext>) {
     this.serviceUrl =
@@ -274,7 +278,7 @@ export class Arkveil<
     this.getUserAttributes = params.getUserAttributes;
     this.getContextAttributes = params.getContextAttributes;
     this.onDenied = params.onDenied;
-    this.logger = params.logger;
+    this.logger = params.logger ?? FAILURES_TO_CONSOLE;
   }
 
   /**
@@ -343,8 +347,8 @@ export class Arkveil<
    * not finite, an invalid date, a promise, a container such as a `Map` that
    * would lose its contents in JSON), a `serviceUrl` that is no
    * http:// or https:// URL and an `apiKey` that is missing or cannot be a
-   * header value. With a logger configured, the SDK reports failures, each
-   * with its own error line.
+   * header value. The SDK logs each of these failures with its own error
+   * line, without a configured logger to the console.
    */
   public async checkPermission(
     request: PermissionCheckRequest<TCode, TUser, TContext>,
@@ -357,7 +361,7 @@ export class Arkveil<
       return unavailable;
     }
     if (!isPermissionDecision(answer.data)) {
-      this.logger?.error(
+      this.logger.error(
         `${check} failed. The server answered ${answer.status}, but not with a permission decision. Check serviceUrl.`,
       );
       return unavailable;
@@ -381,8 +385,8 @@ export class Arkveil<
    * Fail-closed: transport failures and non-OK responses return
    * `{ readCondition: "FALSE", mode: "UNAVAILABLE" }`, so a degraded Arkveil
    * never widens access, and so does, without a call, what
-   * {@link checkPermission} refuses to send. With a logger configured, the
-   * SDK reports failures. A malformed `datasetCode` throws instead —
+   * {@link checkPermission} refuses to send. The SDK logs the failure. A
+   * malformed `datasetCode` throws instead —
    * that is a programming/configuration error, not a runtime condition.
    */
   public async buildReadCondition(
@@ -411,7 +415,7 @@ export class Arkveil<
       };
     }
     if (typeof data.readCondition !== "string") {
-      this.logger?.error(
+      this.logger.error(
         `[Arkveil] Read condition for dataset ${datasetCode} violates the contract: ` +
           "the response is missing readCondition. Denying rather than proceeding unchecked.",
       );
@@ -462,8 +466,7 @@ export class Arkveil<
    * Fail-closed: transport failures and non-OK responses return `SELECT
    * FALSE` in every field the operation has, with `mode: "UNAVAILABLE"`, and
    * so does, without a call, what {@link checkPermission} refuses to send.
-   * With a logger configured, the SDK reports failures. A malformed
-   * `datasetCode`, an unknown
+   * The SDK logs the failure. A malformed `datasetCode`, an unknown
    * `operation`, or `ids` that contradict the operation throw instead — those
    * are programming/configuration errors, not runtime conditions.
    */
@@ -476,7 +479,7 @@ export class Arkveil<
 
     // Nothing targeted ⇒ nothing to authorize: no request, no checks.
     if (ids !== undefined && ids.length === 0) {
-      this.logger?.info(
+      this.logger.info(
         `[Arkveil] ${operation} on dataset ${datasetCode} targets no rows; skipping the write checks.`,
       );
       return { mode: MODE_NO_OP };
@@ -506,7 +509,7 @@ export class Arkveil<
         response.reason === CONTRACT_VIOLATION
           ? " Denying rather than proceeding unchecked."
           : "";
-      this.logger?.error(
+      this.logger.error(
         `[Arkveil] Write checks for dataset ${datasetCode} violate the contract: ${violation}.${denied}`,
       );
     }
@@ -545,8 +548,8 @@ export class Arkveil<
    * Fail-closed: transport failures and non-OK responses return
    * `{ touchCondition: "FALSE", mode: "UNAVAILABLE" }`, for an `UPDATE` with
    * `resultSql: "SELECT FALSE"`, and so does, without a call, what
-   * {@link checkPermission} refuses to send. With a logger configured, the
-   * SDK reports failures. The mode `UNAVAILABLE`, a `resultSql` that is
+   * {@link checkPermission} refuses to send. The SDK logs the failure. The
+   * mode `UNAVAILABLE`, a `resultSql` that is
    * `DENY_SQL` and a `FALSE` with a `reason` mean that Arkveil gave no
    * decision: stop before the statement, or an outage reads as "nothing to
    * do". A malformed `datasetCode` or an operation with no WHERE clause
@@ -592,7 +595,7 @@ export class Arkveil<
         response.reason === CONTRACT_VIOLATION
           ? " Denying rather than proceeding unchecked."
           : "";
-      this.logger?.error(
+      this.logger.error(
         `[Arkveil] Touch condition for dataset ${datasetCode} violates the contract: ${violation}.${denied}`,
       );
     }
@@ -623,7 +626,7 @@ export class Arkveil<
     if (answer === undefined || answer === CONTRACT_VIOLATION) return answer;
     const { status, data } = answer;
     if (typeof data !== "object" || data === null || Array.isArray(data)) {
-      this.logger?.error(
+      this.logger.error(
         `${subject} failed. The server answered ${status}, but not with a JSON object. Check serviceUrl.`,
       );
       return undefined;
@@ -654,24 +657,24 @@ export class Arkveil<
   > {
     const prepared = prepareBody(payload);
     if ("refusal" in prepared) {
-      this.logger?.error(`${subject} was not sent. ${prepared.refusal}`);
+      this.logger.error(`${subject} was not sent. ${prepared.refusal}`);
       return undefined;
     }
     const origin = httpOrigin(this.serviceUrl);
     if (origin === undefined) {
-      this.logger?.error(
+      this.logger.error(
         `${subject} was not sent. serviceUrl is not an http:// or https:// URL. Check serviceUrl.`,
       );
       return undefined;
     }
     if (this.apiKey === "") {
-      this.logger?.error(
+      this.logger.error(
         `${subject} was not sent. apiKey is missing. Set apiKey to your Arkveil API key.`,
       );
       return undefined;
     }
     if (!isSendableHeaderValue(this.apiKey)) {
-      this.logger?.error(`${subject} was not sent. ${UNSENDABLE_API_KEY}`);
+      this.logger.error(`${subject} was not sent. ${UNSENDABLE_API_KEY}`);
       return undefined;
     }
 
@@ -696,7 +699,7 @@ export class Arkveil<
         },
       );
     } catch (error) {
-      this.logger?.error(
+      this.logger.error(
         `${subject} failed: cannot reach ${origin} (${shown(messageOf(error))}).`,
       );
       return undefined;
@@ -708,7 +711,7 @@ export class Arkveil<
       statusText: this.hideApiKey(answer.statusText),
     };
     if ("bodyError" in answer) {
-      this.logger?.error(
+      this.logger.error(
         ok
           ? `${subject} failed. The server answered ${answer.status}, but the body of the answer could not be read (${shown(messageOf(answer.bodyError))}).`
           : `${subject} failed. ${describeHttpFailure(shownStatus, undefined)} The body of the answer could not be read.`,
@@ -717,7 +720,7 @@ export class Arkveil<
     }
     if (!ok) {
       const detail = answerDetail(answer.body, (text) => this.hideApiKey(text));
-      this.logger?.error(
+      this.logger.error(
         `${subject} failed. ${describeHttpFailure(shownStatus, detail)}`,
       );
       return undefined;
@@ -743,7 +746,7 @@ export class Arkveil<
             ? "reason"
             : undefined;
       if (malformed !== undefined) {
-        this.logger?.error(
+        this.logger.error(
           `${subject} failed. The server answered ${answer.status}, but the answer's ${malformed} is not a string. Check serviceUrl.`,
         );
         return CONTRACT_VIOLATION;
@@ -785,11 +788,11 @@ export class Arkveil<
     if (reason === METADATA_MISSING) {
       const number =
         typeof decisionId === "string" ? ` Decision ${decisionId}.` : "";
-      this.logger?.error(
+      this.logger.error(
         `${subject} denied with reason ${METADATA_MISSING}. The server could not find usable dataset metadata. Check the dataset registration and the runtime mirror.${number}`,
       );
     } else if (reason === ATTRIBUTE_INCOMPATIBLE) {
-      this.logger?.warn(
+      this.logger.warn(
         `${subject} reported ${ATTRIBUTE_INCOMPATIBLE}. An attribute value does not match its declared type. A condition that depends on it cannot grant access. Other conditions can still grant access. Fix the value or its schema.`,
       );
     } else {
@@ -797,7 +800,7 @@ export class Arkveil<
         typeof decisionId === "string"
           ? `the server log for decision ${decisionId}`
           : "the server log";
-      this.logger?.warn(`${subject} reported ${reason}. Check ${place}.`);
+      this.logger.warn(`${subject} reported ${reason}. Check ${place}.`);
     }
   }
 
@@ -810,7 +813,7 @@ export class Arkveil<
     mode: string,
   ): void {
     if (mode !== "NORMAL") {
-      this.logger?.warn(
+      this.logger.warn(
         `[Arkveil] ${operation} for ${subject} served in degraded mode "${mode}".`,
       );
     }

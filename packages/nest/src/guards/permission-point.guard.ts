@@ -80,7 +80,11 @@ export class PermissionPointGuard implements CanActivate {
         throw error;
       }
 
-      this.logger.error("[Arkveil] Permission check error:", error);
+      // The stack only: an error of an HTTP client carries its headers.
+      this.logger.error(
+        "[Arkveil] Permission check error:",
+        error instanceof Error ? error.stack : error,
+      );
       throw new ForbiddenException("Permission check failed. Access denied.");
     }
   }

@@ -358,3 +358,58 @@ describe("permissionPoint: a status that arrived decides", () => {
     ]);
   });
 });
+
+describe("permissionPoint without a logger", () => {
+  async function consoleOf(
+    respond: () => Promise<Response>,
+    getUserAttributes?: () => Record<string, unknown>,
+    secret = API_KEY,
+  ) {
+    answer(respond);
+    const lines: string[] = [];
+    const spies = (["log", "info", "warn", "error"] as const).map((level) =>
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        for (const text of args.flatMap((arg) => textsOf(arg))) {
+          if (text.includes(secret)) leaks.push(text);
+        }
+        lines.push(`${level} ${args.map(String).join(" ")}`);
+      }),
+    );
+    try {
+      const client = new ArkveilNodeClient({
+        serviceUrl: "http://localhost:8080",
+        apiKey: API_KEY,
+        retryAttempts: 1,
+        getUserAttributes,
+        onDenied: () => {},
+      });
+      await client.permissionPoint("invoices:edit")({}, {});
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    return lines;
+  }
+
+  it("writes the error of an extractor to the console without its properties", async () => {
+    const [line, ...others] = await consoleOf(
+      async () => json({ granted: true, mode: "NORMAL" }),
+      () => {
+        throw Object.assign(new Error("the session service answered 500"), {
+          config: { headers: { Authorization: "Bearer session-token" } },
+        });
+      },
+      "session-token",
+    );
+
+    expect(line).toMatch(
+      /^error \[Arkveil\] permissionPoint error: Error: the session service answered 500\n +at /,
+    );
+    expect(others).toEqual([]);
+  });
+
+  it("writes nothing for a denial by policy", async () => {
+    expect(
+      await consoleOf(async () => json({ granted: false, mode: "NORMAL" })),
+    ).toEqual([]);
+  });
+});

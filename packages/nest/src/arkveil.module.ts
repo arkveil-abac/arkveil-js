@@ -20,10 +20,27 @@ const { ConfigurableModuleClass, MODULE_OPTIONS_TOKEN } =
     .setFactoryMethodName("create")
     .build();
 
+/** The core's default logger, with the Logger of Nest in place of the console. */
+function failuresToNest(): ArkveilModuleOptions["logger"] {
+  const logger = new Logger("Arkveil");
+  return {
+    log() {},
+    info() {},
+    warn() {},
+    error(message, ...args) {
+      logger.error(message, ...args);
+    },
+  };
+}
+
 const ArkveilProvider: Provider = {
   provide: Arkveil,
   useFactory: (options: ArkveilModuleOptions) => {
-    return new Arkveil(options);
+    if (options.logger) return new Arkveil(options);
+    // Not a spread: the options can be a class that inherits its extractors.
+    return new Arkveil(
+      Object.create(options, { logger: { value: failuresToNest() } }),
+    );
   },
   inject: [MODULE_OPTIONS_TOKEN],
 };

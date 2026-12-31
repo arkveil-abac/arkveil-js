@@ -46,7 +46,7 @@ export class ArkveilNodeClient<
         );
         result = await this.checkPermission(permissionRequest);
       } catch (error) {
-        this.logger?.error("[Arkveil] permissionPoint error:", error);
+        this.logger.error("[Arkveil] permissionPoint error:", error);
       }
 
       if (result?.granted === true) {
@@ -55,7 +55,7 @@ export class ArkveilNodeClient<
       }
 
       if (result) {
-        this.logger?.warn(deniedLine(code, result));
+        this.logger.warn(deniedLine(code, result));
       }
       try {
         await this.handleDenied(req, res, next, undefined, result?.reason);

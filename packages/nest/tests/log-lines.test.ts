@@ -2,9 +2,14 @@ import "reflect-metadata";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ForbiddenException, Logger } from "@nestjs/common";
 import { Reflector } from "@nestjs/core";
+import { Test } from "@nestjs/testing";
 import { Arkveil } from "arkveil";
 // Built output, like guard-di.test.ts.
-import { PermissionPoint, PermissionPointGuard } from "../dist/index.js";
+import {
+  ArkveilModule,
+  PermissionPoint,
+  PermissionPointGuard,
+} from "../dist/index.js";
 
 class InvoicesController {
   @PermissionPoint("invoices:edit")
@@ -252,5 +257,110 @@ describe("PermissionPointGuard: the number of the decision in the line of a deni
     ).toEqual([
       "warn [Arkveil] Access denied to action invoices:edit by policy. Decision [apiKey].",
     ]);
+  });
+});
+
+describe("ArkveilModule without a logger (built output)", () => {
+  async function linesOf(respond: () => Promise<Response>, logger?: any) {
+    vi.stubGlobal("fetch", vi.fn(respond));
+    const lines: string[] = [];
+    for (const level of ["log", "warn", "error"] as const) {
+      vi.spyOn(Logger.prototype, level).mockImplementation(function (
+        this: any,
+        ...args: any[]
+      ) {
+        lines.push(`${level} ${this.context} ${args.map(String).join(" ")}`);
+      });
+    }
+    const testingModule = await Test.createTestingModule({
+      imports: [
+        ArkveilModule.forRoot({
+          serviceUrl: "http://localhost:8080",
+          apiKey: API_KEY,
+          retryAttempts: 1,
+          logger,
+        }),
+      ],
+    }).compile();
+    lines.splice(0);
+    await testingModule
+      .get(Arkveil)
+      .checkPermission({ actionCode: "invoices:edit", user: {}, context: {} });
+    return lines;
+  }
+
+  const refusedKey = async () =>
+    json({ detail: "Invalid API key" }, 401, "Unauthorized");
+
+  it("writes a failed check to the Logger of Nest", async () => {
+    expect(await linesOf(refusedKey)).toEqual([
+      "error Arkveil [Arkveil] Permission check for action invoices:edit failed. The server returned 401 Unauthorized: Invalid API key. Check apiKey.",
+    ]);
+  });
+
+  it("writes nothing for a denial with a reason", async () => {
+    expect(
+      await linesOf(async () =>
+        json({
+          granted: false,
+          mode: "MIRROR_STALE",
+          reason: "MIRROR_STALE",
+        }),
+      ),
+    ).toEqual([]);
+  });
+
+  it("keeps the extractors that a class of options inherits", async () => {
+    class Options {
+      serviceUrl = "http://localhost:8080";
+      apiKey = API_KEY;
+      getUserAttributes() {
+        return { suspended: true };
+      }
+    }
+    const testingModule = await Test.createTestingModule({
+      imports: [
+        ArkveilModule.forRootAsync({ useFactory: () => new Options() }),
+      ],
+    }).compile();
+
+    expect(
+      await testingModule
+        .get(Arkveil)
+        .buildPermissionRequest("invoices:edit", {}),
+    ).toMatchObject({ user: { suspended: true } });
+  });
+
+  it("writes the error of an extractor without its properties", async () => {
+    const written: unknown[] = [];
+    vi.spyOn(Logger.prototype, "error").mockImplementation((...args: any[]) => {
+      written.push(...args);
+    });
+    const arkveil = new Arkveil({
+      serviceUrl: "http://localhost:8080",
+      apiKey: API_KEY,
+      getUserAttributes: () => {
+        throw Object.assign(new Error("the session service answered 500"), {
+          config: { headers: { Authorization: "Bearer session-token" } },
+        });
+      },
+    });
+
+    await expect(
+      new PermissionPointGuard(new Reflector(), arkveil).canActivate(
+        httpContext(),
+      ),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(written).toEqual([
+      "[Arkveil] Permission check error:",
+      expect.stringMatching(/^Error: the session service answered 500\n +at /),
+    ]);
+  });
+
+  it("leaves the lines to a logger that was given", async () => {
+    const given = { log() {}, info() {}, warn() {}, error: vi.fn() };
+
+    expect(await linesOf(refusedKey, given)).toEqual([]);
+    expect(given.error).toHaveBeenCalledOnce();
   });
 });
