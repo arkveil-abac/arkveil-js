@@ -278,8 +278,9 @@ Keep irreversible actions, such as sending an email, outside the code you retry.
 The recipes below run inside this wrapper for node-postgres. It begins the
 transaction at REPEATABLE READ, goes on only when a check returns `true`,
 rolls back on a denial or an error, and runs the whole transaction again when
-PostgreSQL answers 40001 or when two answers of an [upsert](#upserts) come from
-two versions of your model. It makes at most three attempts in all:
+PostgreSQL returns SQLSTATE 40001. The wrapper also retries the entire
+transaction if the two responses for an [upsert](#upserts) use different
+model versions. It makes at most three attempts in total.
 
 ```typescript
 import type { Pool, PoolClient } from "pg";
@@ -331,10 +332,10 @@ export async function check(tx: PoolClient, sql: string | undefined) {
 }
 ```
 
-Neither the statement nor a trigger may change the primary key of a row: the
-check finds the rows again by the ids. What triggers and cascades write
-elsewhere is not checked. Name the table with its schema, because the check
-reads the table of the dataset.
+Neither the statement nor a trigger may change a row's primary key.
+The check uses the IDs to find the rows again. It does not cover changes
+that triggers or cascades make elsewhere. Include the schema in the table
+name because the check reads the table specified by the dataset.
 
 #### UPDATE over named rows
 
@@ -395,17 +396,20 @@ complete the response (no `resultSql`, or one without exactly one template),
 so such a response never produces a check that passes. A response served in a
 degraded mode can still carry a usable check.
 
-`substituteIds` is the lower-level helper it uses. The template stands in the
-`resultSql` of a CREATE and of a bulk UPDATE. The helpers double every `'` and
-leave `\` as it is. This needs `standard_conforming_strings = on`, the default
-of PostgreSQL since 9.1.
+`resolveCreateResultSql` uses the lower-level helper `substituteIds`.
+The template appears in `resultSql` for CREATE and bulk UPDATE.
+The helpers double each `'` and leave each `\` unchanged. This requires
+`standard_conforming_strings = on`, the PostgreSQL default since 9.1.
 
 #### Upserts
 
 An upsert (`INSERT … ON CONFLICT … DO UPDATE` or an ORM's `upsert`) can insert some rows and update others. The CREATE check covers only the inserted rows. Split the upsert into four steps in one transaction.
 
 1. Insert the new rows with `INSERT … ON CONFLICT (<target>) DO NOTHING RETURNING <pk>`. Use the same conflict target as the original upsert.
-2. Compare the number of affected rows with the returned rows. If they differ, the INSERT added rows that it did not return: add `RETURNING` with the primary key, and throw. Then run the CREATE check on the primary keys the insert returned. If it returned no rows, skip this check.
+2. Compare the number of rows the INSERT affected with the number it returned.
+   - If the counts differ, the INSERT added rows it did not return. Throw an error. To fix the INSERT, add `RETURNING` with the primary key.
+   - If both counts are zero, skip the CREATE check.
+   - Otherwise, run the CREATE check on the returned primary keys.
 3. Select the primary keys of the rows that conflicted.
 
    ```sql
@@ -414,7 +418,7 @@ An upsert (`INSERT … ON CONFLICT … DO UPDATE` or an ORM's `upsert`) can inse
 
    For a conflict target of several columns, compare them as a row: `WHERE (<a>, <b>) IN ((…), (…))`.
 
-4. If the selection returned no keys, skip the update. Otherwise, ask for the UPDATE checks of those keys and run the TOUCH check. When step 2 ran a CREATE check too, compare the two answers before you update:
+4. If the selection returned no keys, skip the update. Otherwise, request the UPDATE checks for those keys. Run the TOUCH check. If you ran the CREATE check in step 2, compare the CREATE and UPDATE responses before you update the rows.
 
    ```typescript
    if (!sameModel(created, updated)) throw new ModelChanged();
@@ -422,7 +426,7 @@ An upsert (`INSERT … ON CONFLICT … DO UPDATE` or an ORM's `upsert`) can inse
 
    Update exactly those rows. Then run the UPDATE RESULT check on the same keys.
 
-The CREATE answer checked the inserted rows and the UPDATE answer checks the others, so both must come from one version of your model. The wrapper repeats the whole upsert when they do not. Both requests must reach the same store: standalone runtimes with a database each never agree.
+The CREATE check covers the inserted rows. The UPDATE checks cover the other rows. Both responses must use the same model version. If they don't, the wrapper retries the entire upsert. Send both requests to the same store. Standalone runtimes with separate databases always have different stores.
 
 For `pages (id serial PRIMARY KEY, slug text UNIQUE, author text)`, upserted
 by `slug`, step 3 is this statement, with the slugs you sent as `$1` and the
@@ -441,11 +445,12 @@ condition into the statement's `WHERE` clause instead. Ask for the condition
 of the operation you run: the TOUCH policies of `DELETE` and of `UPDATE` are
 different.
 
-The dataset is a table, or a view that still shows a row after the change. A
-check does not see a row that has left the view.
+Use a table or a view that still shows the updated rows. The check cannot
+see a row that disappears from the view after the update.
 
-Two recipes, each inside the transaction wrapper above. Both stop first when
-Arkveil gave no decision. Without this stop, "no rows" would read as a success:
+Both examples use the transaction wrapper above. If Arkveil returns no
+decision, both stop before running the statement. Without this check,
+"no rows" could look like a successful operation.
 
 ```typescript
 import {
@@ -467,8 +472,9 @@ export function requireDecision(answer: TouchConditionResponse) {
 }
 ```
 
-A user whom no policy admits has the condition `FALSE` without a `reason`. The
-recipes go on, and the statement changes no row.
+If no policy grants the user access, Arkveil returns the condition `FALSE`
+without a `reason`. In this case, both examples continue. The statement
+runs and affects no rows.
 
 **DELETE** — complete as-is; a delete has no result phase:
 
@@ -521,18 +527,22 @@ await inTransaction(pool, async (tx) => {
 });
 ```
 
-Both parts come from one answer, so from one version of your model. Do not ask
-`buildWriteChecks` for the second part: a change of the model between two
-requests could let rows through that neither version allows.
+The touch condition and the result check come from the same response,
+so they use the same model version. Do not request the result check from
+`buildWriteChecks`. If the model changes between requests, the update
+could affect rows that neither version allows.
 
-Return the primary key that the model names for the dataset. Other values match
-no row, and the check passes. A statement without `RETURNING` changes rows and
-returns none, so the recipe compares the two numbers. `rowCount` and `rows` are
-the names of node-postgres. With another driver, compare its number of affected
-rows with the rows it returned.
+Return the primary key that the model names for the dataset. With other values
+the check looks at other rows or at none, and it can pass.
 
-Never run a `touchSql` of `buildWriteChecks` after the statement: the pre-state
-it judges no longer exists, so it would deny legitimate updates. Rows outside the subject's touch union
+Without `RETURNING`, an UPDATE can change rows without returning any.
+The node-postgres example compares `rowCount` with the number of entries
+in `rows`. With another driver, compare the number of rows affected with
+the number returned.
+
+Never run `touchSql` from `buildWriteChecks` after the update. It needs
+the original row values. Checking the updated values would reject valid
+updates. Rows outside the subject's touch union
 are simply not touched — that narrowing is deliberate and visible in the
 query, the same trust tier as read filtration. An empty touch union renders
 `FALSE`, so the statement affects zero rows; that is the intended fail-closed
@@ -542,10 +552,12 @@ promise.
 
 ### Two answers, one model
 
-`store` and `revision` name the model that answered. An action check beside a
-condition, or the conditions of two tables, are two answers. Compare them with
-`sameModel` before you change or show a row. Every attempt asks for both again,
-and the new answer about the action decides too:
+`store` and `revision` identify the model version used for a response.
+An operation may need both a permission check and a condition, or a
+condition for each of two tables. Before you change or show a row, use
+`sameModel` to compare the two responses. If it returns `false`, repeat
+both requests. For a permission check, use the latest result
+to decide whether to proceed on each attempt.
 
 ```typescript
 import { sameModel } from "arkveil";
@@ -569,11 +581,15 @@ async function readablePayments() {
 }
 ```
 
-The middleware and the Nest guard keep no answer, so call `checkPermission` in
-the handler when you need its model. Standalone runtimes with a database each never
-agree: send one request of yours to one of them. `sameModel` is false for an answer of
-an older server and for one that the SDK made itself, because neither names a
-model.
+The middleware and the Nest guard do not save the permission response.
+If you need the model version, call `checkPermission` in the handler.
+
+Standalone runtimes with separate databases have different stores.
+If you use these runtimes, send all Arkveil calls for a single
+application request to the same runtime.
+
+Responses from older servers and responses generated by the SDK itself
+do not identify a model. `sameModel` returns `false` for either kind.
 
 ### Fail-closed behavior
 
@@ -589,12 +605,13 @@ model.
   than proceeding unchecked and reports `reason: "CONTRACT_VIOLATION"`. Absent
   fields mean "this operation has no such phase" only where the timing table
   above says so.
-- `buildTouchCondition` **throws** when the answer for an `UPDATE` has no
-  `resultSql`. The server is older than this SDK. The exception stops your code
-  before the UPDATE, where a denial would read as "nothing to do". Upgrade the
+- If an `UPDATE` response lacks `resultSql`, `buildTouchCondition` **throws**.
+  The server is older than the SDK. The exception stops the UPDATE before
+  it runs. A denial here would look like "nothing to do". Upgrade the
   server first, then the SDK.
-- A bulk statement whose answer is no decision must stop, or an outage reads as
-  "nothing to change". `requireDecision` in the recipes above does it.
+- If Arkveil returns no decision, stop before running the bulk statement.
+  Otherwise, an outage can look like "nothing to change". The examples
+  above use `requireDecision` to stop the statement.
 - Transport failures and non-OK responses never widen access. On a transport
   failure the SDK returns a response with mode `UNAVAILABLE` and denying SQL:
   `"FALSE"` for a read or a touch condition, `SELECT FALSE` in every field of
