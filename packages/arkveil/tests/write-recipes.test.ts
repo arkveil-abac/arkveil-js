@@ -6,7 +6,7 @@ import {
   MODE_NO_OP,
   MODE_UNAVAILABLE,
   resolveCreateResultSql,
-  resolveUpdateResultSql,
+  substituteIds,
   type TouchConditionResponse,
 } from "../src/data-conditions";
 
@@ -348,7 +348,7 @@ describe("bulk recipes (conditions/touch)", () => {
     );
     if (rowCount !== updatedIds.length) return tx.rollback();
     if (updatedIds.length === 0) return tx.commit();
-    return (await tx.check(resolveUpdateResultSql(touch, updatedIds)))
+    return (await tx.check(substituteIds(touch.resultSql, updatedIds)))
       ? tx.commit()
       : tx.rollback();
   }
@@ -442,5 +442,86 @@ describe("bulk recipes (conditions/touch)", () => {
       expect(await bulkDelete(tx)).toBe("committed");
       expect(tx.statements).toHaveLength(2);
     }
+  });
+});
+
+describe("several operations in one transaction (conditions/write-templates)", () => {
+  // The order of the README, with the words of a fake database.
+  async function save(tx: FakeTx, addedIds: number[], removedIds: number[]) {
+    const checks = await makeClient().buildWriteTemplates({
+      datasetCode: "shop.public.order_line",
+      user: USER,
+      context: {},
+      operations: ["CREATE", "DELETE"],
+    });
+    if (addedIds.length > 0) {
+      await tx.run("INSERT");
+      const { resultSql } = checks.create;
+      if (!(await tx.check(substituteIds(resultSql, addedIds)))) {
+        return tx.rollback();
+      }
+    }
+    if (removedIds.length > 0) {
+      const { touchSql } = checks.delete;
+      if (!(await tx.check(substituteIds(touchSql, removedIds)))) {
+        return tx.rollback();
+      }
+      await tx.run("DELETE");
+    }
+    return tx.commit();
+  }
+
+  const answer = {
+    create: { resultSql: "SELECT added({{ids}})" },
+    delete: { touchSql: "SELECT removable({{ids}})" },
+    mode: "NORMAL",
+  };
+
+  it("one answer has the checks of both statements", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(answer));
+    vi.stubGlobal("fetch", fetchMock);
+    const tx = new FakeTx();
+
+    expect(await save(tx, [7], [1, 2])).toBe("committed");
+    expect(tx.statements).toEqual([
+      "INSERT",
+      "SELECT added('7')",
+      "SELECT removable('1', '2')",
+      "DELETE",
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("a false check stops before the next statement", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse(answer)),
+    );
+    const tx = new FakeTx((sql) => !sql.includes("removable"));
+
+    expect(await save(tx, [7], [1])).toBe("rolled back");
+    expect(tx.statements).not.toContain("DELETE");
+  });
+
+  it.each([
+    ["a stopped server", () => Promise.reject(new Error("refused"))],
+    ["an older server", async () => jsonResponse({}, 404)],
+    [
+      "a server without the dataset",
+      async () =>
+        jsonResponse({
+          create: { resultSql: DENY_SQL },
+          delete: { touchSql: DENY_SQL },
+          mode: "NORMAL",
+          reason: "METADATA_MISSING",
+        }),
+    ],
+  ])("%s ends in a false check, and nothing stays", async (_label, respond) => {
+    vi.stubGlobal("fetch", vi.fn(respond));
+    const tx = new FakeTx((sql) => sql !== DENY_SQL);
+
+    expect(await save(tx, [7], [])).toBe("rolled back");
+    expect(await save(tx, [], [1])).toBe("rolled back");
+    expect(tx.statements).toEqual(["INSERT", DENY_SQL, DENY_SQL]);
   });
 });

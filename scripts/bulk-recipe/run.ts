@@ -4,12 +4,7 @@ import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import process from "node:process";
-import {
-  Arkveil,
-  resolveCreateResultSql,
-  sameModel,
-  type WriteChecksResponse,
-} from "arkveil";
+import { Arkveil } from "arkveil";
 import pg from "pg";
 import { apply, arkveil as cli, type Model } from "./model.js";
 import * as recipes from "./recipes.js";
@@ -61,7 +56,30 @@ async function freshRows() {
       );
     }
   }
+  await pool.query(
+    `DROP TABLE IF EXISTS public.product, public.order_line;
+     CREATE TABLE public.product (id serial PRIMARY KEY, sku text UNIQUE, price integer, owner_id text DEFAULT 'user-123');
+     INSERT INTO public.product (sku, price, owner_id) VALUES ('mine', 1, 'user-123'), ('theirs', 1, 'other');
+     CREATE TABLE public.order_line (id bigserial PRIMARY KEY, order_id bigint, product text, quantity integer,
+       owner_id text DEFAULT 'user-123', status text DEFAULT 'open');
+     INSERT INTO public.order_line (order_id, product, quantity, owner_id, status) VALUES
+       (1, 'bolt', 1, 'user-123', 'open'), (1, 'nut', 1, 'user-123', 'open'),
+       (1, 'gear', 1, 'user-123', 'shipped'), (1, 'belt', 1, 'other', 'open')`,
+  );
 }
+
+/** What stands in a table of the shop, in the order of the keys. */
+async function shown(columns: string, table: string) {
+  const { rows } = await pool.query({
+    text: `SELECT ${columns} FROM public.${table} ORDER BY id`,
+    rowMode: "array",
+  });
+  return rows.map((row) => row.join(" ")).join(", ");
+}
+const products = () => shown("sku, price", "product");
+const lines = () => shown("product, quantity", "order_line");
+const PRODUCTS = "mine 1, theirs 1";
+const LINES = "bolt 1, nut 1, gear 1, belt 1";
 
 async function amounts(table = "payments") {
   const { rows } = await pool.query(
@@ -70,10 +88,9 @@ async function amounts(table = "payments") {
   return rows.map((row) => row.amount).join(" ");
 }
 
-/** The answers of the client, with something that happens after the one of this method and operation. */
+/** The answers of the client, with something that happens after each one of this method. */
 function afterTheAnswer(
-  method: "buildTouchCondition" | "buildWriteChecks",
-  operation: string,
+  method: "buildTouchCondition" | "buildWriteTemplates",
   happens: () => void,
 ): Arkveil {
   const answers = client(RUNTIME_URL);
@@ -81,13 +98,31 @@ function afterTheAnswer(
     get(target, name) {
       const member = Reflect.get(target, name);
       if (typeof member !== "function") return member;
-      return async (request: { operation?: string }) => {
+      return async (request: unknown) => {
         const answer = await member.call(target, request);
-        if (name === method && request.operation === operation) happens();
+        if (name === method) happens();
         return answer;
       };
     },
   });
+}
+
+/** The pool, with something that happens after each statement of its transactions. */
+function afterEachStatement(happens: (text: string) => unknown): pg.Pool {
+  const connect = async () =>
+    new Proxy(await pool.connect(), {
+      get(target, name) {
+        const member = Reflect.get(target, name);
+        if (typeof member !== "function") return member;
+        if (name !== "query") return member.bind(target);
+        return async (text: string, values?: unknown[]) => {
+          const result = await target.query(text, values);
+          await happens(text);
+          return result;
+        };
+      },
+    });
+  return { connect } as unknown as pg.Pool;
 }
 
 /** A host whose policies cannot be evaluated: a condition of FALSE with its reason, and a usable check. */
@@ -143,6 +178,18 @@ const given = (arkveil = client(RUNTIME_URL), amount = 10) => ({
   arkveil,
   user,
   amount,
+  products: [
+    { sku: "mine", price: 10 },
+    { sku: "new", price: 10 },
+  ],
+  changes: {
+    added: [{ product: "chain", quantity: 7 }],
+    changed: [
+      { id: "1", quantity: 7 },
+      { id: "2", quantity: 8 },
+    ],
+    removedIds: ["3"],
+  },
 });
 const denied = (work: Promise<unknown>) =>
   assert.rejects(work, (error) => error instanceof recipes.WriteDenied);
@@ -211,25 +258,10 @@ await step(
     );
   },
 );
-await step("two answers of one model give the condition", async () => {
-  assert.match(await recipes.twoAnswers(given()), /owner_id/);
-});
-await step(
-  "two answers of one model: a denied action gives no condition",
-  async () => {
-    apply("nothing");
-    const { readCondition } = await client(RUNTIME_URL).buildReadCondition({
-      datasetCode: "billing.public.payments",
-      user,
-      context: {},
-    });
-    assert.match(readCondition, /owner_id/);
-    await assert.rejects(recipes.twoAnswers(given()), /action is denied/);
-  },
-);
 await step(
   "a user whom no policy admits: the UPDATE and the DELETE change no row, and that is no error",
   async () => {
+    apply("nothing");
     await recipes.bulkUpdate(given());
     await recipes.bulkDelete({ ...given(), user: {} });
     assert.equal(await amounts(), "1 1 1 1");
@@ -259,15 +291,13 @@ for (const [first, second] of [
     async () => {
       apply(first);
       await denied(recipes.bulkUpdate(given()));
-      await denied(
-        recipes.bulkUpdate(
-          given(
-            afterTheAnswer("buildTouchCondition", "UPDATE", () =>
-              apply(second),
-            ),
-          ),
-        ),
-      );
+      let applies = 0;
+      const answers = afterTheAnswer("buildTouchCondition", () => {
+        applies++;
+        apply(second);
+      });
+      await denied(recipes.bulkUpdate(given(answers)));
+      assert.equal(applies, 1);
       assert.equal(await amounts(), "1 1 1 1");
     },
   );
@@ -310,78 +340,203 @@ await step(
   },
 );
 
-/** The split upsert as the README tells it in four steps, here for the slugs of the table. */
-async function upsert(arkveil: Arkveil, slugs: string[], amount: number) {
-  let attempts = 0;
-  await recipes.inTransaction(pool, async (tx) => {
-    attempts++;
-    const datasetCode = "billing.public.payments";
-    const inserted = await tx.query(
-      "INSERT INTO public.payments (slug, amount) SELECT slug, $2 FROM unnest($1::text[]) slug ON CONFLICT (slug) DO NOTHING RETURNING id",
-      [slugs, amount],
-    );
-    assert.equal(inserted.rowCount, inserted.rows.length);
-    const insertedIds = inserted.rows.map((row) => row.id);
-    let created: WriteChecksResponse | undefined;
-    if (insertedIds.length > 0) {
-      created = await arkveil.buildWriteChecks({
-        datasetCode,
-        user,
-        context: {},
-        operation: "CREATE",
-      });
-      await recipes.check(tx, resolveCreateResultSql(created, insertedIds));
-    }
-    const others = await tx.query(
-      "SELECT id FROM public.payments WHERE slug = ANY($1::text[]) AND id <> ALL($2::bigint[])",
-      [slugs, insertedIds],
-    );
-    const ids = others.rows.map((row) => row.id);
-    if (ids.length === 0) return;
-    const updated = await arkveil.buildWriteChecks({
-      datasetCode,
-      user,
-      context: {},
-      operation: "UPDATE",
-      ids,
-    });
-    await recipes.check(tx, updated.touchSql);
-    if (created && !sameModel(created, updated))
-      throw new recipes.ModelChanged();
-    await tx.query(
-      "UPDATE public.payments SET amount = $1 WHERE id = ANY($2)",
-      [amount, ids],
-    );
-    await recipes.check(tx, updated.resultSql);
-  });
-  return attempts;
-}
+apply("everything");
 await step(
-  "a split upsert repeats once when the model changes between its two answers",
+  "an upsert adds the new product and changes the one that was there",
   async () => {
-    apply("everything");
-    let changes = 0;
-    const changing = afterTheAnswer(
-      "buildWriteChecks",
-      "CREATE",
-      () => changes++ === 0 && apply("euThenMine"),
-    );
-    assert.equal(await upsert(changing, ["slug-1", "new"], 10), 2);
-    assert.equal(await amounts(), "10 10 1 1 1");
+    await recipes.upsert(given());
+    assert.equal(await products(), "mine 10, theirs 1, new 10");
+    await recipes.upsert(given());
+    assert.equal(await products(), "mine 10, theirs 1, new 10");
   },
 );
-await step("a split upsert gives up after three attempts", async () => {
-  let changes = 0;
-  const changing = afterTheAnswer("buildWriteChecks", "CREATE", () =>
-    apply(changes++ % 2 === 0 ? "everything" : "euThenMine"),
-  );
-  await assert.rejects(
-    upsert(changing, ["slug-1", "new"], 10),
-    recipes.ModelChanged,
-  );
-  assert.equal(changes, 3);
-  assert.equal(await amounts(), "1 1 1 1");
+for (const [check, product] of [
+  ["CREATE RESULT", { sku: "free", price: 0 }],
+  ["UPDATE TOUCH", { sku: "theirs", price: 10 }],
+  ["UPDATE RESULT", { sku: "mine", price: 100 }],
+] as const) {
+  await step(`an upsert that ${check} refuses saves nothing`, async () => {
+    const more = [{ sku: "new", price: 10 }, product];
+    await denied(recipes.upsert({ ...given(), products: more }));
+    assert.equal(await products(), PRODUCTS);
+  });
+}
+for (const [says, sent] of [
+  ["a new SKU twice", ["new", "new"]],
+  ["a SKU that was there twice", ["mine", "mine"]],
+  ["a new SKU whose row a trigger drops", ["dropped"]],
+] as const) {
+  await step(`an upsert with ${says} is not saved`, async () => {
+    await pool.query(
+      `CREATE OR REPLACE FUNCTION public.drop_the_row() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+       CREATE TRIGGER dropped BEFORE INSERT ON public.product FOR EACH ROW
+         WHEN (NEW.sku = 'dropped') EXECUTE FUNCTION public.drop_the_row()`,
+    );
+    const more = sent.map((sku, index) => ({ sku, price: 10 + index }));
+    await assert.rejects(
+      recipes.upsert({ ...given(), products: more }),
+      new RegExp(`Expected ${sent.length} rows, got ${sent.length - 1}`),
+    );
+    assert.equal(await products(), PRODUCTS);
+  });
+}
+await step(
+  "without RETURNING an upsert and an order say so, and nothing is saved",
+  async () => {
+    for (const recipe of [
+      recipes.upsertWithoutReturning,
+      recipes.orderWithoutReturning,
+    ]) {
+      await assert.rejects(recipe(given()), /Look at the ids and at RETURNING/);
+    }
+    assert.equal(await products(), PRODUCTS);
+    assert.equal(await lines(), LINES);
+  },
+);
+await step(
+  "another transaction changes the product in between: the upsert repeats once, with the same checks",
+  async () => {
+    let answers = 0;
+    let attempts = 0;
+    const counting = afterTheAnswer("buildWriteTemplates", () => answers++);
+    const other = afterEachStatement(async (text) => {
+      if (text.startsWith("BEGIN")) attempts++;
+      if (attempts === 1 && text.startsWith("SELECT id FROM public.product"))
+        await pool.query("UPDATE public.product SET price = 2 WHERE id = 1");
+    });
+    await recipes.upsert({ ...given(counting), pool: other });
+    assert.equal(await products(), "mine 10, theirs 1, new 10");
+    assert.deepEqual([answers, attempts], [1, 2]);
+  },
+);
+
+await step(
+  "one request for three operations: each check has a place for the ids",
+  async () => {
+    const checks = await recipes.introduction(given());
+    for (const sql of [
+      checks.create.resultSql,
+      checks.update.touchSql,
+      checks.update.resultSql,
+      checks.delete.touchSql,
+    ]) {
+      assert.equal(sql.split("{{ids}}").length, 2);
+    }
+  },
+);
+await step("an order is saved with all its changes", async () => {
+  await recipes.order(given());
+  assert.equal(await lines(), "bolt 7, nut 8, belt 1, chain 7");
 });
+await step("an order without a change is a success", async () => {
+  const changes = { added: [], changed: [], removedIds: [] };
+  await recipes.order({ ...given(), changes });
+  assert.equal(await lines(), LINES);
+});
+for (const [check, change] of [
+  ["CREATE RESULT", { added: [{ product: "chain", quantity: 0 }] }],
+  ["UPDATE TOUCH", { changed: [{ id: "3", quantity: 7 }], removedIds: [] }],
+  ["UPDATE RESULT", { changed: [{ id: "1", quantity: 100 }] }],
+  ["DELETE TOUCH", { removedIds: ["3", "4"] }],
+] as [string, Partial<recipes.Given["changes"]>][]) {
+  await step(`an order that ${check} refuses is not saved`, async () => {
+    const changes = { ...given().changes, ...change };
+    await denied(recipes.order({ ...given(), changes }));
+    assert.equal(await lines(), LINES);
+  });
+}
+for (const [says, id] of [
+  ["a line that somebody else removed", "99"],
+  ["a line of another order", "5"],
+] as const) {
+  await step(`an order with ${says} is not saved`, async () => {
+    await pool.query(
+      "INSERT INTO public.order_line (order_id, product, quantity) VALUES (2, 'cog', 1)",
+    );
+    for (const wrong of [
+      { changed: [{ id, quantity: 7 }] },
+      { removedIds: [id] },
+    ]) {
+      const changes = { ...given().changes, ...wrong };
+      await assert.rejects(
+        recipes.order({ ...given(), changes }),
+        /Expected 1 rows, got 0/,
+      );
+    }
+    assert.equal(await lines(), `${LINES}, cog 1`);
+  });
+}
+
+/** The recipe with another model applied after the answer, and with one applied after its INSERT. */
+async function withAnApply(
+  recipe: (given: recipes.Given) => Promise<void>,
+  first: Model,
+  second: Model,
+  ends: (saving: Promise<void>) => Promise<void>,
+) {
+  let applies = 0;
+  const applied = () => {
+    applies++;
+    apply(second);
+  };
+  for (const change of [
+    { arkveil: afterTheAnswer("buildWriteTemplates", applied) },
+    {
+      pool: afterEachStatement((text) => {
+        if (text.startsWith("INSERT INTO")) applied();
+      }),
+    },
+  ]) {
+    applies = 0;
+    await freshRows();
+    apply(first);
+    await ends(recipe({ ...given(), ...change }));
+    assert.equal(applies, 1);
+  }
+}
+for (const [first, second] of [
+  ["onlyInserts", "onlyUpdates"],
+  ["onlyUpdates", "onlyInserts"],
+] as const) {
+  await step(
+    `${first} denies the upsert, and still does when ${second} is applied between its steps`,
+    async () => {
+      apply(first);
+      await denied(recipes.upsert(given()));
+      await withAnApply(recipes.upsert, first, second, async (saving) => {
+        await denied(saving);
+        assert.equal(await products(), PRODUCTS);
+      });
+    },
+  );
+}
+await step(
+  "a user who may change lines and not remove them: the change is saved, and the removal takes all of it back",
+  async () => {
+    apply("noDeletes");
+    await denied(recipes.order(given()));
+    assert.equal(await lines(), LINES);
+    const changes = { ...given().changes, removedIds: [] };
+    await recipes.order({ ...given(), changes });
+    assert.equal(await lines(), "bolt 7, nut 8, gear 1, belt 1, chain 7");
+  },
+);
+await step(
+  "noDeletes denies the order, and still does when everything is applied between its steps",
+  () =>
+    withAnApply(recipes.order, "noDeletes", "everything", async (saving) => {
+      await denied(saving);
+      assert.equal(await lines(), LINES);
+    }),
+);
+await step(
+  "everything saves the order whole, also when nothing is applied between its steps",
+  () =>
+    withAnApply(recipes.order, "everything", "nothing", async (saving) => {
+      await saving;
+      assert.equal(await lines(), "bolt 7, nut 8, belt 1, chain 7");
+    }),
+);
 
 /** What the output of `arkveil abac touch` tells a reader to do, on one connection. */
 async function byTheOutput(): Promise<"committed" | "rolled back"> {
@@ -439,6 +594,14 @@ for (const [model, ends, left] of [
   );
 }
 
+/** Without a decision the upsert and the order end in the error of `check`, and nothing is saved. */
+async function nothingIsSaved(arkveil: Arkveil) {
+  await denied(recipes.upsert(given(arkveil)));
+  await denied(recipes.order(given(arkveil)));
+  assert.equal(await products(), PRODUCTS);
+  assert.equal(await lines(), LINES);
+}
+
 if (OLDER_URL) {
   await step(
     "an older runtime: the SDK throws, and no UPDATE runs",
@@ -457,12 +620,17 @@ if (OLDER_URL) {
       await recipes.bulkDelete(given(client(OLDER_URL)));
     },
   );
+  await step(
+    "an older runtime does not know the request for several operations: nothing is saved",
+    () => nothingIsSaved(client(OLDER_URL)),
+  );
 }
 await step(
-  "a stopped runtime: both recipes throw, and no statement runs",
+  "a stopped runtime: both bulk recipes throw before their statement, and an upsert and an order save nothing",
   async () => {
     execFileSync("docker", ["stop", RUNTIME_CONTAINER]);
     await noDecision(client(RUNTIME_URL), /UNAVAILABLE/);
+    await nothingIsSaved(client(RUNTIME_URL));
   },
 );
 await pool.end();

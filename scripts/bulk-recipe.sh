@@ -10,7 +10,8 @@
 #
 # usage: scripts/bulk-recipe.sh <runtime image> <arkveil-*.tgz> <arkveil-cli-*.tgz> [<image of an older runtime>]
 #
-# An older runtime is one whose answer for a bulk UPDATE has no resultSql.
+# An older runtime is one whose answer for a bulk UPDATE has no resultSql, and
+# which does not know conditions/write-templates.
 set -euo pipefail
 
 IMAGE=$1

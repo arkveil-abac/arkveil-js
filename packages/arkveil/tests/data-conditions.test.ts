@@ -5,7 +5,6 @@ import {
   normalizeDatasetCode,
   prepareWriteChecksIds,
   resolveCreateResultSql,
-  sameModel,
   substituteIds,
   CONTRACT_VIOLATION,
   DENY_SQL,
@@ -359,47 +358,5 @@ describe("applyTouchConditionContract", () => {
       response,
       violation: "DELETE returned an unexpected resultSql. The SDK ignored it",
     });
-  });
-});
-
-describe("sameModel", () => {
-  const answer = { store: "w/e", revision: 4 };
-
-  it("takes two answers of one store with one revision for one model", () => {
-    expect(sameModel(answer, { ...answer })).toBe(true);
-    expect(
-      sameModel({ store: "e", revision: 0 }, { store: "e", revision: 0 }),
-    ).toBe(true);
-  });
-
-  it.each([
-    ["another store", { store: "w/f", revision: 4 }],
-    ["another revision", { store: "w/e", revision: 5 }],
-    ["no store", { revision: 4 }],
-    ["no revision", { store: "w/e" }],
-    ["neither", {}],
-    ["null for both", { store: null, revision: null }],
-  ])("tells it from an answer with %s", (_label, other) => {
-    expect(sameModel(answer, other as any)).toBe(false);
-    expect(sameModel(other as any, answer)).toBe(false);
-  });
-
-  it.each([
-    ["no names at all", {}],
-    ["null for both", { store: null, revision: null }],
-    ["no store", { revision: 4 }],
-    ["an empty store", { store: "", revision: 4 }],
-    ["a store that is a number", { store: 7, revision: 4 }],
-    ["no revision", { store: "e" }],
-    ["a negative revision", { store: "e", revision: -1 }],
-    ["half a revision", { store: "e", revision: 1.5 }],
-    ["a revision that is text", { store: "e", revision: "4" }],
-    [
-      "a revision too large to be told from the next",
-      { store: "e", revision: 2 ** 53 },
-    ],
-    ["no number", { store: "e", revision: NaN }],
-  ])("never takes two equal answers with %s for one model", (_label, both) => {
-    expect(sameModel(both as any, { ...both } as any)).toBe(false);
   });
 });

@@ -3,24 +3,33 @@ import { fetchWithRetry, type Answer } from "./utils/fetch-with-retry";
 import {
   applyTouchConditionContract,
   applyWriteChecksContract,
+  applyWriteTemplatesContract,
   assertTouchOperation,
   CONTRACT_VIOLATION,
   DENY_CONDITION,
   DENY_SQL,
   denyTouchCondition,
   denyWriteChecks,
+  denyWriteTemplates,
   METADATA_MISSING,
   ATTRIBUTE_INCOMPATIBLE,
   MODE_NO_OP,
   MODE_UNAVAILABLE,
   normalizeDatasetCode,
+  prepareOperations,
   prepareWriteChecksIds,
+  type BulkUpdateResponse,
   type ReadConditionRequest,
   type ReadConditionResponse,
   type TouchConditionRequest,
   type TouchConditionResponse,
+  type TouchOperation,
   type WriteChecksRequest,
   type WriteChecksResponse,
+  type WriteOperation,
+  type WriteTemplatesDecision,
+  type WriteTemplatesRequest,
+  type WriteTemplatesResponse,
 } from "./data-conditions";
 
 /**
@@ -228,8 +237,8 @@ export interface PermissionCheckResponse {
   /**
    * The store of the model that decided. Treat it as text. `revision` counts
    * the changes of this store alone, so the two together name one model.
-   * Compare two answers with `sameModel`. Absent from an older server, from a
-   * store without a model, and when the SDK itself denied.
+   * Absent from an older server, from a store without a model, and when the
+   * SDK itself denied.
    */
   store?: string;
   /**
@@ -452,7 +461,7 @@ export class Arkveil<
    * `ids` are required and non-empty for `UPDATE`/`DELETE` (sent as strings;
    * the server inlines them as typed literals) and must be absent for
    * `CREATE` — its `resultSql` comes back with the `{{ids}}` template, which
-   * `resolveCreateResultSql` fills with the ids the insert produced. A CREATE
+   * `substituteIds` fills with the ids the insert produced. A CREATE
    * denial can return `SELECT FALSE` without a template. An empty
    * `ids` list targets nothing, so the SDK skips the request entirely and
    * returns `{ mode: "NO_OP" }` — run no checks and no mutation.
@@ -523,6 +532,78 @@ export class Arkveil<
   }
 
   /**
+   * Fetch the SQL checks for **several operations** on one dataset in one
+   * request (`POST /abac/conditions/write-templates`): an upsert, or an order
+   * whose lines are added, changed and removed. Ask before the transaction.
+   *
+   * The answer has a member for each operation you asked for. Each check
+   * carries the `{{ids}}` template, which `substituteIds` fills with the ids of
+   * the rows, or is `SELECT FALSE`. The ids never leave your application. Run `touchSql` before
+   * its statement and `resultSql` right after it, in one transaction, and roll
+   * back unless each returns `true`. An operation that changes no row needs no
+   * check. All checks come from one version of the model.
+   *
+   * | Mutation | Member            | `touchSql`            | `resultSql`          |
+   * | -------- | ----------------- | --------------------- | -------------------- |
+   * | CREATE   | `create`          | —                     | **after** the insert |
+   * | UPDATE   | `update`          | **before** the update | **after** the update |
+   * | DELETE   | `delete`          | **before** the delete | —                    |
+   *
+   * Fail-closed: a transport failure and a non-OK response, a 404 of an older
+   * server among them, return `SELECT FALSE` in every check, with
+   * `mode: "UNAVAILABLE"`, and so does, without a call, what
+   * {@link checkPermission} refuses to send. An answer with a missing check or
+   * with one that has no single place for the ids denies in every check, with
+   * `reason: "CONTRACT_VIOLATION"`. The SDK logs the failure. `substituteIds`
+   * gives `SELECT FALSE` back as it is, so your check then rolls back. A
+   * malformed `datasetCode` and a list that is empty or names anything but
+   * `CREATE`, `UPDATE` and `DELETE` throw.
+   */
+  public async buildWriteTemplates<
+    TOperations extends readonly WriteOperation[] | readonly [],
+  >(
+    request: WriteTemplatesRequest<TUser, TContext, TOperations>,
+  ): Promise<WriteTemplatesResponse<TOperations>> {
+    const datasetCode = normalizeDatasetCode(request.datasetCode);
+    const operations = prepareOperations(request.operations);
+
+    const data = await this.postConditions<WriteTemplatesDecision>(
+      "write-templates",
+      {
+        datasetCode,
+        user: request.user,
+        context: request.context,
+        operations,
+      },
+      `[Arkveil] Write templates request for dataset ${datasetCode}`,
+    );
+    if (data === undefined || data === CONTRACT_VIOLATION) {
+      return denyWriteTemplates(
+        operations,
+        MODE_UNAVAILABLE,
+        data,
+      ) as WriteTemplatesResponse<TOperations>;
+    }
+
+    const { response, violation } = applyWriteTemplatesContract(
+      operations,
+      data,
+    );
+    if (violation) {
+      this.logger.error(
+        `[Arkveil] Write templates for dataset ${datasetCode} violate the contract: ${violation}. Denying rather than proceeding unchecked.`,
+      );
+    }
+    this.reportReason("Write templates", datasetCode, response);
+    this.flagDegradedMode(
+      "write templates",
+      `dataset ${datasetCode}`,
+      response.mode,
+    );
+    return response as WriteTemplatesResponse<TOperations>;
+  }
+
+  /**
    * Fetch the SQL touch condition for a **bulk** mutation whose rows are
    * named by a predicate rather than by id (`POST /abac/conditions/touch`):
    * a bare boolean expression over the operation's TOUCH union, aliased like
@@ -536,7 +617,7 @@ export class Arkveil<
    *   delete has no result phase.
    * - `UPDATE … WHERE <predicate> AND (<touchCondition>) RETURNING <pk>`,
    *   then the `resultSql` of the same answer, filled with the returned ids by
-   *   `resolveUpdateResultSql`. Roll back unless it returns `true`. Both parts
+   *   `substituteIds`. Roll back unless it returns `true`. Both parts
    *   come from one version of the model. Do not ask `buildWriteChecks` for
    *   the second part: the model can change between two requests.
    *
@@ -556,6 +637,11 @@ export class Arkveil<
    * (`CREATE`) throws. So does an `UPDATE` answer without `resultSql`, which
    * an older server sends.
    */
+  public buildTouchCondition<TOperation extends TouchOperation>(
+    request: TouchConditionRequest<TUser, TContext> & { operation: TOperation },
+  ): Promise<
+    TOperation extends "UPDATE" ? BulkUpdateResponse : TouchConditionResponse
+  >;
   public async buildTouchCondition(
     request: TouchConditionRequest<TUser, TContext>,
   ): Promise<TouchConditionResponse> {
@@ -614,7 +700,7 @@ export class Arkveil<
    * is logged, for the callers to apply their fail-closed defaults.
    */
   private async postConditions<T>(
-    endpoint: "read" | "write" | "touch",
+    endpoint: "read" | "write" | "write-templates" | "touch",
     payload: Record<string, unknown>,
     subject: string,
   ): Promise<T | typeof CONTRACT_VIOLATION | undefined> {

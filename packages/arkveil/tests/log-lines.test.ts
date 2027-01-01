@@ -184,6 +184,18 @@ describe("an apiKey that cannot be a header value", () => {
       { touchCondition: "FALSE", mode: "UNAVAILABLE" },
       `error [Arkveil] Touch condition request for dataset billing.public.invoices was not sent. ${refused}`,
     ],
+    [
+      "write templates",
+      (arkveil: Arkveil) =>
+        arkveil.buildWriteTemplates({
+          datasetCode: "billing.public.invoices",
+          user: {},
+          context: {},
+          operations: ["DELETE"],
+        }),
+      { delete: { touchSql: "SELECT FALSE" }, mode: "UNAVAILABLE" },
+      `error [Arkveil] Write templates request for dataset billing.public.invoices was not sent. ${refused}`,
+    ],
   ])("finds it before %s", async (_label, call, denied, line) => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
@@ -1280,6 +1292,19 @@ describe("an answer whose mode or reason is not of the contract's type", () => {
         reason: "CONTRACT_VIOLATION",
       },
     ],
+    [
+      "write templates with a mode that is an object",
+      (arkveil: Arkveil) =>
+        arkveil.buildWriteTemplates({ ...readRequest, operations: ["DELETE"] }),
+      '{"delete":{"touchSql":"SELECT ok({{ids}})"},"mode":{"text":"probe-key"}}',
+      "Write templates request",
+      "mode",
+      {
+        delete: { touchSql: "SELECT FALSE" },
+        mode: "UNAVAILABLE",
+        reason: "CONTRACT_VIOLATION",
+      },
+    ],
   ])(
     "takes %s for a contract violation, and prints nothing of it",
     async (_label, call, body, subject, member, denied) => {
@@ -1356,6 +1381,12 @@ describe("the number of a decision", () => {
           operation: "DELETE",
           ids: ["inv-1"],
         }),
+    ],
+    [
+      "Write templates",
+      { delete: { touchSql: "SELECT FALSE" } },
+      (arkveil: Arkveil) =>
+        arkveil.buildWriteTemplates({ ...asked, operations: ["DELETE"] }),
     ],
   ] as const;
 

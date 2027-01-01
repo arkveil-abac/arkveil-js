@@ -213,7 +213,7 @@ Arkveil can also protect **data** (datasets = database tables). The SDK's job
 is to obtain SQL enforcement artifacts from Arkveil and hand them to your
 application, which applies them to its own queries — the SDK never receives
 policies, only rendered SQL
-(PostgreSQL-flavored today). All three endpoints share the base URL and
+(PostgreSQL-flavored today). All four endpoints share the base URL and
 API-key auth with `checkPermission`, and are served identically by the Arkveil
 kernel and a self-hosted `arkveil-runtime` sidecar — point `serviceUrl` at
 either.
@@ -225,15 +225,21 @@ sending and throws on any other shape — there is no 2-segment shorthand and no
 
 Data policies come in three types, and each produces a different artifact:
 
-| Type     | Governs                                  | Judged                                | SDK method                                 |
-| -------- | ---------------------------------------- | ------------------------------------- | ------------------------------------------ |
-| `READ`   | which rows a user sees                   | at read time                          | `buildReadCondition`                       |
-| `TOUCH`  | which existing rows a mutation may touch | before the mutation, on current state | `buildWriteChecks` / `buildTouchCondition` |
-| `RESULT` | the state a mutation may leave rows in   | after the mutation, same transaction  | `buildWriteChecks` / `buildTouchCondition` |
+| Type     | Governs                                  | Judged                                | SDK method                                                         |
+| -------- | ---------------------------------------- | ------------------------------------- | ------------------------------------------------------------------ |
+| `READ`   | which rows a user sees                   | at read time                          | `buildReadCondition`                                               |
+| `TOUCH`  | which existing rows a mutation may touch | before the mutation, on current state | `buildWriteChecks` / `buildWriteTemplates` / `buildTouchCondition` |
+| `RESULT` | the state a mutation may leave rows in   | after the mutation, same transaction  | `buildWriteChecks` / `buildWriteTemplates` / `buildTouchCondition` |
 
 `TOUCH` governs `UPDATE`/`DELETE`, `RESULT` governs `CREATE`/`UPDATE`. Each
 operation has its own union of grants; a mutation whose union has no
 applicable policy is denied whole.
+
+Which method to use for a write:
+
+- One UPDATE or DELETE of rows whose ids you know: [`buildWriteChecks`](#buildwritechecksrequest--mutations-over-named-rows).
+- An INSERT, an upsert, or several operations in one transaction: [`buildWriteTemplates`](#buildwritetemplatesrequest--several-operations-in-one-transaction).
+- An UPDATE or DELETE of rows that a predicate names: [`buildTouchCondition`](#buildtouchconditionrequest--bulk-mutations-by-predicate).
 
 ### `buildReadCondition(request)` — filtering reads
 
@@ -288,9 +294,8 @@ Keep irreversible actions, such as sending an email, outside the code you retry.
 The recipes below run inside this wrapper for node-postgres. It begins the
 transaction at REPEATABLE READ, goes on only when a check returns `true`,
 rolls back on a denial or an error, and runs the whole transaction again when
-PostgreSQL returns SQLSTATE 40001. The wrapper also retries the entire
-transaction if the two responses for an [upsert](#upserts) use different
-model versions. It makes at most three attempts in total.
+PostgreSQL returns SQLSTATE 40001. It makes at most three attempts in total.
+In the recipes `pool`, `arkveil` and `user` are those of your application.
 
 ```typescript
 import type { Pool, PoolClient } from "pg";
@@ -299,15 +304,6 @@ export class WriteDenied extends Error {
   constructor() {
     super(
       "A check of Arkveil did not return true. The transaction is rolled back.",
-    );
-  }
-}
-
-export class ModelChanged extends Error {
-  constructor() {
-    super(
-      "The two checks of this upsert do not come from one version of the model. The model changed, " +
-        "or the requests reach standalone runtimes with a database each, or the server is older than this SDK.",
     );
   }
 }
@@ -325,9 +321,7 @@ export async function inTransaction<T>(
       return result;
     } catch (error) {
       await tx.query("ROLLBACK");
-      const retry =
-        error instanceof ModelChanged ||
-        (error as { code?: string }).code === "40001";
+      const retry = (error as { code?: string }).code === "40001";
       if (!retry || attempt === 3) throw error;
     } finally {
       tx.release();
@@ -339,6 +333,14 @@ export async function check(tx: PoolClient, sql: string | undefined) {
   const result =
     sql === undefined ? undefined : await tx.query(`${sql} AS allowed`);
   if (result?.rows[0]?.allowed !== true) throw new WriteDenied();
+}
+
+export function expectRows(actual: number | null, expected: number | null) {
+  if (actual !== expected) {
+    throw new Error(
+      `Expected ${expected} rows, got ${actual}. Look at the ids and at RETURNING.`,
+    );
+  }
 }
 ```
 
@@ -374,79 +376,254 @@ await inTransaction(pool, async (tx) => {
 targets nothing: the SDK skips the request and returns `{ mode: "NO_OP" }` —
 run no checks and no mutation.
 
-A check ignores an id that matches no row. For CREATE, pass exactly the ids the insert returned. Keep large numeric ids as strings or bigints. A JavaScript number above 2^53 can refer to a different row.
+A check ignores an id that matches no row. Keep large numeric ids as strings or bigints. A JavaScript number above 2^53 can refer to a different row.
+
+A `CREATE` sends no `ids`, because they exist only after the insert. Ask for
+its check with `buildWriteTemplates`, as [the CREATE path](#the-create-path)
+shows.
+
+### `buildWriteTemplates(request)` — several operations in one transaction
+
+An application saves an order. One line is new, two are changed and one is
+gone. Its transaction runs an INSERT, an UPDATE and a DELETE on one table. An
+upsert is the same with an INSERT and an UPDATE. Ask once for all of them,
+before the transaction:
+
+```typescript
+const checks = await arkveil.buildWriteTemplates({
+  datasetCode: "shop.public.order_line",
+  user: { id: "user-123" },
+  context: {},
+  operations: ["CREATE", "UPDATE", "DELETE"],
+});
+```
+
+The answer has a member for each operation you asked for. All its checks come
+from one version of the model.
+
+| Operation | Before the statement                           | Right after the statement                    |
+| --------- | ---------------------------------------------- | -------------------------------------------- |
+| CREATE    | —                                              | `create.resultSql`, over the ids it returned |
+| UPDATE    | `update.touchSql`, over the ids it will change | `update.resultSql`, over the same ids        |
+| DELETE    | `delete.touchSql`, over the ids it will remove | —                                            |
+
+Each check has a place for the ids, the text `{{ids}}`, or it is
+`SELECT FALSE`, which denies. `substituteIds(sql, ids)` fills the place in and
+leaves `SELECT FALSE` as it is. The request takes no ids, so they never leave
+your application.
+
+A check speaks only of the ids you give it. These rules tie it to the rows
+that your statement changes:
+
+- Pass the primary key that the model names for the dataset. With other values
+  the check looks at other rows or at none, and it can pass.
+- Let the UPDATE and the DELETE name exactly the checked ids.
+- Compare the number of changed rows with the number of ids. A check ignores an
+  id that matches no row, such as a line that somebody else removed.
+- For an INSERT, pass exactly the ids that it returned.
+- Run `resultSql` right after its statement. A later statement can change or
+  remove the row before the check sees it.
+- Name a table, or a view that still shows the rows after the change. The check
+  cannot see a row that disappears from the view.
+- Skip the checks of an operation that changes no row. `substituteIds` throws
+  for an empty list, so look at the length first.
+
+**The type of the answer follows `operations`.** For a list written in the call,
+`checks.update` is there, and `checks.delete` does not compile when you did not
+ask for `DELETE`. For a list that your code puts together at run time, every
+member is optional. A missing member means that you did not ask for this
+operation. It never means that the operation needs no check.
+
+**`SELECT FALSE` means that Arkveil gave no decision.** It is exported as
+`DENY_SQL`. `substituteIds` returns it as it is, so `check` throws and the
+transaction rolls back. A user whom no policy lets delete gets an ordinary check
+that is false for every row.
+
+**One request is about one dataset.** If a transaction changes two tables, ask
+twice, both times before the transaction. The two answers can come from two
+versions of the model. `store` and `revision` name the version of each.
+
+**An older server does not know this request.** It answers 404, and every check
+is `SELECT FALSE`. Upgrade the server first, then the code that calls this
+method.
 
 #### The CREATE path
 
-A `CREATE` sends no `ids` (they exist only after the insert), so its
-`resultSql` comes back with an `{{ids}}` template. Insert first, then fill the
-template with the ids the insert produced:
+The ids of new rows exist only after the insert. Insert first, then check the
+rows by the ids that the insert returned:
 
 ```typescript
-import { resolveCreateResultSql } from "arkveil";
+import { substituteIds } from "arkveil";
 
+const checks = await arkveil.buildWriteTemplates({
+  datasetCode: "billing.public.payments",
+  user,
+  context: {},
+  operations: ["CREATE"],
+});
 await inTransaction(pool, async (tx) => {
-  const checks = await arkveil.buildWriteChecks({
-    datasetCode: "billing.public.payments",
-    user,
-    context: {},
-    operation: "CREATE",
-  });
   const inserted = await tx.query(
     "INSERT INTO public.payments (amount) VALUES ($1) RETURNING id",
     [amount],
   );
+  expectRows(inserted.rows.length, 1);
   const insertedIds = inserted.rows.map((row) => row.id);
-  await check(tx, resolveCreateResultSql(checks, insertedIds));
+  await check(tx, substituteIds(checks.create.resultSql, insertedIds));
 });
 ```
 
-`resolveCreateResultSql` returns `SELECT FALSE` whenever the SDK cannot
-complete the response (no `resultSql`, or one without exactly one template),
-so such a response never produces a check that passes. A response served in a
-degraded mode can still carry a usable check.
+`substituteIds` writes each id as a text literal. It doubles each `'` and leaves
+each `\` unchanged. This requires `standard_conforming_strings = on`, the
+PostgreSQL default since 9.1.
 
-`resolveCreateResultSql` uses the lower-level helper `substituteIds`.
-The template appears in `resultSql` for CREATE and bulk UPDATE.
-The helpers double each `'` and leave each `\` unchanged. This requires
-`standard_conforming_strings = on`, the PostgreSQL default since 9.1.
+`buildWriteChecks` answers for a CREATE too, with the same place for the ids.
+`resolveCreateResultSql(answer, insertedIds)` of the earlier versions still
+fills it in. It returns `SELECT FALSE` for an answer it cannot complete.
 
 #### Upserts
 
-An upsert (`INSERT … ON CONFLICT … DO UPDATE` or an ORM's `upsert`) can insert some rows and update others. The CREATE check covers only the inserted rows. Split the upsert into four steps in one transaction.
+An upsert (`INSERT … ON CONFLICT … DO UPDATE` or an ORM's `upsert`) can insert some rows and update others. The CREATE check covers only the inserted rows. Split the upsert into four steps in one transaction. One request before it has the checks of both operations.
 
-1. Insert the new rows with `INSERT … ON CONFLICT (<target>) DO NOTHING RETURNING <pk>`. Use the same conflict target as the original upsert.
-2. Compare the number of rows the INSERT affected with the number it returned.
-   - If the counts differ, the INSERT added rows it did not return. Throw an error. To fix the INSERT, add `RETURNING` with the primary key.
-   - If both counts are zero, skip the CREATE check.
-   - Otherwise, run the CREATE check on the returned primary keys.
-3. Select the primary keys of the rows that conflicted.
+1. Insert the new rows with `INSERT … ON CONFLICT (<target>) DO NOTHING RETURNING <pk>`. Use the same conflict target as the original upsert. Compare the number of rows it added with the number it returned. If they differ, add `RETURNING` with the primary key.
+2. Run the CREATE check on the returned primary keys. Skip it if the INSERT added no row.
+3. Select the primary keys of the rows that were there before. These are the rows with the keys you sent, without the rows from step 1. If there are none, the upsert is done.
+4. Run the TOUCH check on these primary keys. Update exactly these rows. Then run the RESULT check on the same primary keys.
 
-   ```sql
-   SELECT <pk> FROM <table> WHERE <target> IN (<the keys you sent>) AND <pk> <> ALL(<the keys that came back>)
-   ```
+This is the whole upsert for a table
+`product (id serial PRIMARY KEY, sku text UNIQUE, price integer)`:
 
-   For a conflict target of several columns, compare them as a row: `WHERE (<a>, <b>) IN ((…), (…))`.
+```typescript
+import { substituteIds } from "arkveil";
 
-4. If the selection returned no keys, skip the update. Otherwise, request the UPDATE checks for those keys. Run the TOUCH check. If you ran the CREATE check in step 2, compare the CREATE and UPDATE responses before you update the rows.
+async function saveProducts(products: { sku: string; price: number }[]) {
+  const skus = products.map((product) => product.sku);
+  const prices = products.map((product) => product.price);
+  const checks = await arkveil.buildWriteTemplates({
+    datasetCode: "shop.public.product",
+    user,
+    context: {},
+    operations: ["CREATE", "UPDATE"],
+  });
 
-   ```typescript
-   if (!sameModel(created, updated)) throw new ModelChanged();
-   ```
+  await inTransaction(pool, async (tx) => {
+    // 1. Insert the new rows.
+    const inserted = await tx.query(
+      `INSERT INTO public.product (sku, price)
+         SELECT sku, price FROM unnest($1::text[], $2::integer[]) AS sent (sku, price)
+         ON CONFLICT (sku) DO NOTHING
+         RETURNING id`,
+      [skus, prices],
+    );
+    expectRows(inserted.rows.length, inserted.rowCount);
 
-   Update exactly those rows. Then run the UPDATE RESULT check on the same keys.
+    // 2. Check the rows that it added.
+    const insertedIds = inserted.rows.map((row) => row.id);
+    if (insertedIds.length > 0) {
+      await check(tx, substituteIds(checks.create.resultSql, insertedIds));
+    }
 
-The CREATE check covers the inserted rows. The UPDATE checks cover the other rows. Both responses must use the same model version. If they don't, the wrapper retries the entire upsert. Send both requests to the same store. Standalone runtimes with separate databases always have different stores.
+    // 3. Select the rows that were there before.
+    const existing = await tx.query(
+      `SELECT id FROM public.product
+         WHERE sku = ANY($1::text[]) AND id <> ALL($2::integer[])`,
+      [skus, insertedIds],
+    );
+    const existingIds = existing.rows.map((row) => row.id);
+    // Fails for a row that a trigger dropped and for a SKU sent twice.
+    expectRows(insertedIds.length + existingIds.length, skus.length);
+    if (existingIds.length === 0) return;
 
-For `pages (id serial PRIMARY KEY, slug text UNIQUE, author text)`, upserted
-by `slug`, step 3 is this statement, with the slugs you sent as `$1` and the
-ids step 1 returned as `$2` (an empty array when it returned none):
-
-```sql
-SELECT id FROM pages WHERE slug = ANY($1::text[]) AND id <> ALL($2::integer[])
+    // 4. Check them, update them, and check what the UPDATE left.
+    await check(tx, substituteIds(checks.update.touchSql, existingIds));
+    const updated = await tx.query(
+      `UPDATE public.product SET price = sent.price
+         FROM unnest($1::text[], $2::integer[]) AS sent (sku, price)
+         WHERE product.id = ANY($3::integer[]) AND product.sku = sent.sku`,
+      [skus, prices, existingIds],
+    );
+    expectRows(updated.rowCount, existingIds.length);
+    await check(tx, substituteIds(checks.update.resultSql, existingIds));
+  });
+}
 ```
 
-Use this split when the selection in step 3 matches the unique constraint's equality rules. The example uses a unique slug. Other conflict targets may require a different selection. The CREATE check knows only the ids you pass. Passing every id that an unsplit `ON CONFLICT … DO UPDATE` returned does not replace the TOUCH check of the updated rows.
+For a conflict target of several columns, compare them as a row in step 3: `WHERE (<a>, <b>) IN ((…), (…))`.
+
+Use this split when the selection in step 3 matches the unique constraint's equality rules. The example uses a unique text. Other conflict targets may require a different selection. Passing every id that an unsplit `ON CONFLICT … DO UPDATE` returned does not replace the TOUCH check of the updated rows.
+
+#### An order with its lines
+
+The user adds lines to an order, changes some and removes others. All of it is
+saved, or nothing. The table is
+`order_line (id bigserial PRIMARY KEY, order_id bigint, product text, quantity integer)`:
+
+```typescript
+import { substituteIds } from "arkveil";
+
+interface LineChanges {
+  added: { product: string; quantity: number }[];
+  changed: { id: string; quantity: number }[];
+  removedIds: string[];
+}
+
+async function saveLines(
+  orderId: string,
+  { added, changed, removedIds }: LineChanges,
+) {
+  const checks = await arkveil.buildWriteTemplates({
+    datasetCode: "shop.public.order_line",
+    user,
+    context: {},
+    operations: ["CREATE", "UPDATE", "DELETE"],
+  });
+
+  await inTransaction(pool, async (tx) => {
+    if (added.length > 0) {
+      const inserted = await tx.query(
+        `INSERT INTO public.order_line (order_id, product, quantity)
+           SELECT $1::bigint, product, quantity
+             FROM unnest($2::text[], $3::integer[]) AS added (product, quantity)
+           RETURNING id`,
+        [
+          orderId,
+          added.map((line) => line.product),
+          added.map((line) => line.quantity),
+        ],
+      );
+      expectRows(inserted.rows.length, added.length);
+      const addedIds = inserted.rows.map((row) => row.id);
+      await check(tx, substituteIds(checks.create.resultSql, addedIds));
+    }
+
+    if (changed.length > 0) {
+      const changedIds = changed.map((line) => line.id);
+      await check(tx, substituteIds(checks.update.touchSql, changedIds));
+      const updated = await tx.query(
+        `UPDATE public.order_line SET quantity = changed.quantity
+           FROM unnest($1::bigint[], $2::integer[]) AS changed (id, quantity)
+           WHERE order_line.id = changed.id AND order_line.order_id = $3::bigint`,
+        [changedIds, changed.map((line) => line.quantity), orderId],
+      );
+      expectRows(updated.rowCount, changedIds.length);
+      await check(tx, substituteIds(checks.update.resultSql, changedIds));
+    }
+
+    if (removedIds.length > 0) {
+      await check(tx, substituteIds(checks.delete.touchSql, removedIds));
+      const removed = await tx.query(
+        `DELETE FROM public.order_line
+           WHERE id = ANY($1::bigint[]) AND order_id = $2::bigint`,
+        [removedIds, orderId],
+      );
+      expectRows(removed.rowCount, removedIds.length);
+    }
+  });
+}
+```
+
+The UPDATE and the DELETE name the order too. If somebody else removed one of
+the lines in the meantime, or a line belongs to another order, `expectRows`
+throws and nothing is saved. Show the order again and let the user decide.
 
 ### `buildTouchCondition(request)` — bulk mutations by predicate
 
@@ -509,7 +686,7 @@ await inTransaction(pool, async (tx) => {
 that came with the condition:
 
 ```typescript
-import { resolveUpdateResultSql } from "arkveil";
+import { substituteIds } from "arkveil";
 
 await inTransaction(pool, async (tx) => {
   const touch = await arkveil.buildTouchCondition({
@@ -533,7 +710,7 @@ await inTransaction(pool, async (tx) => {
   }
   if (updated.rows.length === 0) return;
   const updatedIds = updated.rows.map((row) => row.id);
-  await check(tx, resolveUpdateResultSql(touch, updatedIds));
+  await check(tx, substituteIds(touch.resultSql, updatedIds));
 });
 ```
 
@@ -560,51 +737,10 @@ composition, not an error. When the ids are known upfront, prefer
 `buildWriteChecks` — deny-whole over the enumerated rows is the stricter
 promise.
 
-### Two answers, one model
-
-`store` and `revision` identify the model version used for a response.
-An operation may need both a permission check and a condition, or a
-condition for each of two tables. Before you change or show a row, use
-`sameModel` to compare the two responses. If it returns `false`, repeat
-both requests. For a permission check, use the latest result
-to decide whether to proceed on each attempt.
-
-```typescript
-import { sameModel } from "arkveil";
-
-async function readablePayments() {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const permission = await arkveil.checkPermission({
-      actionCode: "billing:payment-list",
-      user,
-      context: {},
-    });
-    if (!permission.granted) throw new Error("The action is denied.");
-    const condition = await arkveil.buildReadCondition({
-      datasetCode: "billing.public.payments",
-      user,
-      context: {},
-    });
-    if (sameModel(permission, condition)) return condition.readCondition;
-  }
-  throw new Error("The two answers do not come from one version of the model.");
-}
-```
-
-The middleware and the Nest guard do not save the permission response.
-If you need the model version, call `checkPermission` in the handler.
-
-Standalone runtimes with separate databases have different stores.
-If you use these runtimes, send all Arkveil calls for a single
-application request to the same runtime.
-
-Responses from older servers and responses generated by the SDK itself
-do not identify a model. `sameModel` returns `false` for either kind.
-
 ### Fail-closed behavior
 
-- `reason: "METADATA_MISSING"` comes back with `SELECT FALSE` in every field
-  the operation has. The server could not find usable dataset metadata. Check
+- `reason: "METADATA_MISSING"` comes back with `SELECT FALSE` in every check
+  you asked for. The server could not find usable dataset metadata. Check
   the dataset registration and the runtime mirror. The SDK logs it as an
   error; compare against the exported `METADATA_MISSING`
   constant to surface it.
@@ -615,6 +751,11 @@ do not identify a model. `sameModel` returns `false` for either kind.
   than proceeding unchecked and reports `reason: "CONTRACT_VIOLATION"`. Absent
   fields mean "this operation has no such phase" only where the timing table
   above says so.
+- In an answer of `buildWriteTemplates` each check is looked at by itself. It
+  has exactly one place for the ids, or it is `SELECT FALSE` in an answer with
+  a `reason`. A missing check or any other text denies the whole answer with
+  `reason: "CONTRACT_VIOLATION"`. A `reason` excuses no other check, because it
+  can belong to one check of several.
 - If an `UPDATE` response lacks `resultSql`, `buildTouchCondition` **throws**.
   The server is older than the SDK. The exception stops the UPDATE before
   it runs. A denial here would look like "nothing to do". Upgrade the
@@ -625,17 +766,18 @@ do not identify a model. `sameModel` returns `false` for either kind.
 - Transport failures and non-OK responses never widen access. On a transport
   failure the SDK returns a response with mode `UNAVAILABLE` and denying SQL:
   `"FALSE"` for a read or a touch condition, `SELECT FALSE` in every field of
-  the write checks and in the `resultSql` of a bulk `UPDATE`. Retries follow the rules of `checkPermission`. The SDK
+  the write checks, in every check of `buildWriteTemplates` and in the
+  `resultSql` of a bulk `UPDATE`. Retries follow the rules of `checkPermission`. The SDK
   returns the same without a call when the attributes, `serviceUrl` or `apiKey`
   would make `checkPermission` refuse to send.
 - An empty `UPDATE` or `DELETE` target list returns `NO_OP`.
 - The SDK rejects invalid dataset codes, operations and ID lists before
   sending a request. A malformed `datasetCode`, an unknown `operation`, or
   `ids` that contradict the operation (sent with `CREATE`, missing for
-  `UPDATE`/`DELETE`) **throw**. So does an id that is not a string, a bigint
-  or a safe integer (`null`, `undefined`, a row object instead of its key), in
-  `buildWriteChecks`, `resolveCreateResultSql`, `resolveUpdateResultSql` and
-  `substituteIds`. An
+  `UPDATE`/`DELETE`) **throw**. So does an empty `operations` list. So does an
+  id that is not a string, a bigint or a safe integer (`null`, `undefined`, a
+  row object instead of its key), in `buildWriteChecks`,
+  `resolveCreateResultSql` and `substituteIds`. An
   evaluating server rejects invalid requests with HTTP 400. A runtime under
   `FAIL_CLOSED` can deny before validating the IDs. No write proceeds either
   way: the caller never receives a check to pass.

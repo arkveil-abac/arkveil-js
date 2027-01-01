@@ -183,14 +183,16 @@ Creates a middleware that checks permissions before allowing access to the route
 The client inherits the core SDK's data-protection methods —
 `buildReadCondition` (a SQL condition to AND into your SELECTs),
 `buildWriteChecks` (the pre-state `touchSql` / post-state `resultSql` checks
-to run inside a mutation's transaction, over the ids it targets), and
+to run inside a mutation's transaction, over the ids it targets),
+`buildWriteTemplates` (the checks of an INSERT, an upsert or several operations
+in one transaction, asked for before it), and
 `buildTouchCondition` (a condition to compose into a bulk `UPDATE`/`DELETE`'s
 WHERE clause, for an `UPDATE` together with the check of the changed rows) —
-plus the helpers `resolveCreateResultSql`, `resolveUpdateResultSql`,
-`substituteIds` and `sameModel`.
+plus `substituteIds`, which puts the ids of the rows into a check.
 See the [`arkveil` core README](https://www.npmjs.com/package/arkveil) for the
 full contract: which check exists for CREATE/UPDATE/DELETE and when it runs,
-the bulk recipes, and the fail-closed semantics.
+the recipes for an upsert, an order with its lines and a bulk change, and the
+fail-closed semantics.
 
 ## License
 
