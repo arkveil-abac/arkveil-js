@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
+  applyTouchConditionContract,
   applyWriteChecksContract,
   normalizeDatasetCode,
   prepareWriteChecksIds,
@@ -220,5 +221,142 @@ describe("applyWriteChecksContract", () => {
     expect(violation).toBe(
       "DELETE returned an unexpected resultSql. The SDK ignored it",
     );
+  });
+});
+
+describe("applyTouchConditionContract", () => {
+  const DATASET = "billing.public.payments";
+  const TOUCH = '"p"."status" = \'draft\'';
+  const CHECK = `SELECT ok(${IDS_PLACEHOLDER})`;
+  const model = { revision: 41, store: "w/e", decisionId: "d" };
+
+  function contract(operation: "UPDATE" | "DELETE", response: object) {
+    return applyTouchConditionContract(operation, DATASET, response as any);
+  }
+
+  it.each([undefined, null, 7])(
+    "denies both parts of an UPDATE without a condition, whatever its check is",
+    (touchCondition) => {
+      for (const resultSql of [CHECK, undefined]) {
+        expect(
+          contract("UPDATE", {
+            touchCondition,
+            resultSql,
+            mode: "NORMAL",
+            ...model,
+          }),
+        ).toEqual({
+          response: {
+            touchCondition: "FALSE",
+            resultSql: DENY_SQL,
+            mode: "NORMAL",
+            reason: CONTRACT_VIOLATION,
+          },
+          violation: "the response is missing touchCondition",
+        });
+      }
+    },
+  );
+
+  it("denies a DELETE without a condition, which has no second part", () => {
+    expect(contract("DELETE", {}).response).toEqual({
+      touchCondition: "FALSE",
+      mode: "UNAVAILABLE",
+      reason: CONTRACT_VIOLATION,
+    });
+  });
+
+  it.each([
+    ["nothing", {}],
+    ["null", { resultSql: null }],
+    ["an older runtime's denial", { reason: "MIRROR_STALE" }],
+    ["an older server's missing dataset", { reason: METADATA_MISSING }],
+  ])("throws for an UPDATE whose check is %s", (_label, more) => {
+    expect(() =>
+      contract("UPDATE", { touchCondition: "FALSE", mode: "NORMAL", ...more }),
+    ).toThrowError(
+      /^The answer for a bulk UPDATE of billing\.public\.payments has no resultSql/,
+    );
+  });
+
+  it.each([
+    ["alone", {}],
+    ["with a reason beside it", { reason: "ATTRIBUTE_INCOMPATIBLE" }],
+    ["with the model that decided", model],
+    ["with a condition that denies", { touchCondition: "FALSE" }],
+  ])("passes a check with one template as it came, %s", (_label, more) => {
+    const response = {
+      touchCondition: TOUCH,
+      resultSql: CHECK,
+      mode: "NORMAL",
+      ...more,
+    };
+
+    expect(contract("UPDATE", response)).toEqual({ response });
+  });
+
+  it.each([
+    [METADATA_MISSING, "NORMAL"],
+    ["MIRROR_STALE", "MIRROR_STALE"],
+    ["ATTRIBUTE_INCOMPATIBLE", "NORMAL"],
+  ])(
+    "denies both parts for a check without a template that comes with %s, and calls it no violation",
+    (reason, mode) => {
+      expect(
+        contract("UPDATE", {
+          touchCondition: TOUCH,
+          resultSql: "SELECT TRUE",
+          mode,
+          reason,
+          ...model,
+        }),
+      ).toEqual({
+        response: {
+          touchCondition: "FALSE",
+          resultSql: DENY_SQL,
+          mode,
+          reason,
+          ...model,
+        },
+      });
+    },
+  );
+
+  it.each([
+    [0, "SELECT TRUE", undefined, CONTRACT_VIOLATION],
+    [2, `${CHECK} AND ${CHECK}`, undefined, CONTRACT_VIOLATION],
+    [2, `${CHECK} AND ${CHECK}`, "EVALUATION_ERROR", "EVALUATION_ERROR"],
+    [3, IDS_PLACEHOLDER.repeat(3), METADATA_MISSING, METADATA_MISSING],
+  ])(
+    "denies both parts for a check with %s templates",
+    (count, resultSql, sent, reason) => {
+      expect(
+        contract("UPDATE", {
+          touchCondition: TOUCH,
+          resultSql,
+          mode: "NORMAL",
+          ...(sent ? { reason: sent } : {}),
+          ...model,
+        }),
+      ).toEqual({
+        response: {
+          touchCondition: "FALSE",
+          resultSql: DENY_SQL,
+          mode: "NORMAL",
+          reason,
+        },
+        violation: `UPDATE resultSql contains ${count} {{ids}} templates. It must contain exactly one`,
+      });
+    },
+  );
+
+  it("takes a check off a DELETE, which has no such phase", () => {
+    const response = { touchCondition: TOUCH, mode: "NORMAL", ...model };
+
+    expect(contract("DELETE", response)).toEqual({ response });
+    expect(contract("DELETE", { ...response, resultSql: CHECK })).toEqual({
+      response,
+      violation: "DELETE returned an unexpected resultSql. The SDK ignored it",
+    });
   });
 });

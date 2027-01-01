@@ -647,6 +647,18 @@ describe("the data calls send the same attributes, so they get the same check", 
         }),
       { touchCondition: "FALSE", mode: "UNAVAILABLE" },
     ],
+    [
+      "write templates",
+      "Write templates",
+      (arkveil: Arkveil, user: any, context: any) =>
+        arkveil.buildWriteTemplates({
+          datasetCode: "billing.public.invoices",
+          user,
+          context,
+          operations: ["DELETE"],
+        }),
+      { delete: { touchSql: "SELECT FALSE" }, mode: "UNAVAILABLE" },
+    ],
   ] as const;
 
   it.each(dataCalls)(

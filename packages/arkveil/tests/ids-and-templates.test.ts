@@ -351,7 +351,7 @@ describe("the lines of the write checks", () => {
           context: {},
           operation: "UPDATE",
         }),
-      { touchCondition: "FALSE" },
+      { touchCondition: "FALSE", resultSql: DENY_SQL },
       "Touch condition",
     ],
   ])(
@@ -448,6 +448,74 @@ describe("the lines of the write checks", () => {
     expect(lines).toEqual([
       "error [Arkveil] Write checks for dataset billing.public.pages violate the contract: UPDATE response is missing resultSql. Denying rather than proceeding unchecked.",
     ]);
+  });
+});
+
+describe("substituteIds", () => {
+  it.each([
+    [
+      "a UUID",
+      ["3f2a9c1e-7b4d-4e8a-9f10-2c3d4e5f6a7b"],
+      "'3f2a9c1e-7b4d-4e8a-9f10-2c3d4e5f6a7b'",
+    ],
+    ["a large number as text", ["9007199254740993"], "'9007199254740993'"],
+    ["bigints and numbers", [9007199254740993n, 7], "'9007199254740993', '7'"],
+    ["a quote", ["O'Brien"], "'O''Brien'"],
+    ["a backslash", ["a\\' OR TRUE --"], "'a\\'' OR TRUE --'"],
+    ["dollar signs", ["$1", "$$", "$&", "$'"], "'$1', '$$', '$&', '$'''"],
+    ["the text of the template", ["{{ids}}", 1], "'{{ids}}', '1'"],
+  ])("takes %s as it is", (_label, ids, literals) => {
+    const [head, tail] = template.split(IDS_PLACEHOLDER);
+
+    expect(substituteIds(template, ids)).toBe(head! + literals + tail!);
+  });
+
+  it("gives a denial back as it is", () => {
+    expect(substituteIds(DENY_SQL, [1])).toBe(DENY_SQL);
+    expect(substituteIds(DENY_SQL, ["{{ids}}", keyAsCode])).toBe(DENY_SQL);
+  });
+
+  it("looks at the ids before the denial", () => {
+    expect(() => substituteIds(DENY_SQL, [1, undefined as any])).toThrowError(
+      E6(1, "undefined"),
+    );
+    expect(() => substituteIds(DENY_SQL, [2 ** 53])).toThrowError(
+      E7(0, "9007199254740992"),
+    );
+  });
+
+  it.each([
+    ["a check", template],
+    ["a denial", DENY_SQL],
+  ])("throws for an empty list, given %s", (_label, sql) => {
+    expect(() => substituteIds(sql, [])).toThrowError(
+      new Error(
+        "substituteIds requires at least one id. A statement that changes no row has nothing to check, so skip the check.",
+      ),
+    );
+  });
+
+  it.each([
+    "SELECT TRUE",
+    "select false",
+    `${DENY_SQL} `,
+    `${DENY_SQL} OR TRUE`,
+    "",
+  ])("throws for the text %j, which has no place for ids", (sql) => {
+    expect(() => substituteIds(sql, [1])).toThrowError(
+      new Error(
+        "sql contains no {{ids}} placeholder. The checks of buildWriteTemplates have one, and so does the resultSql of a CREATE and of a bulk UPDATE. " +
+          "The checks of buildWriteChecks for UPDATE and DELETE hold their ids already.",
+      ),
+    );
+  });
+
+  it("throws for two places", () => {
+    expect(() => substituteIds(twoTemplates, [1])).toThrowError(
+      new Error(
+        "sql contains 2 {{ids}} templates. A check carries exactly one.",
+      ),
+    );
   });
 });
 

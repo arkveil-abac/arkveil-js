@@ -23,7 +23,7 @@ const app = express();
 const arkveil = new Arkveil({
   serviceUrl: "https://api.arkveil.com",
   apiKey: "your-api-key",
-  logger: console, // opt in: without a logger the SDK logs nothing
+  logger: console, // optional: without it the SDK logs errors only
   getUserAttributes: (req) => ({ id: req.user?.id }),
   onDenied: (req, res) => {
     res.status(403).json({
@@ -69,7 +69,7 @@ Use the `request` option to pass the request attributes a permission point needs
 
 Formulas treat a missing attribute as null. For example, `request.discount is null or user.role = "manager"` grants access when `request.discount` is missing.
 
-Send every attribute the action's policies read. Read each attribute from the same place your handler does. Return a plain object with its own enumerable attributes. The SDK checks the result before sending it. JSON omits undefined properties and values available only through prototype getters. If the result cannot be sent as given, the SDK denies access. With a `logger` configured, it also logs an error.
+Send every attribute the action's policies read. Read each attribute from the same place your handler does. Return a plain object with its own enumerable attributes. The SDK checks the result before sending it. JSON omits undefined properties and values available only through prototype getters. If the result cannot be sent as given, the SDK denies access and logs an error.
 
 The SDK also checks the results of `getUserAttributes` and `getContextAttributes`. Return `{}` when there are no attributes and your attribute type allows it. At runtime, the SDK also treats `undefined` and `null` as empty results. A value with a `toJSON` method, such as a model of an ORM, is sent as its JSON form.
 
@@ -154,7 +154,7 @@ Extends the base Arkveil class with Node.js-specific middleware functionality.
 - `retryAttempts` (number, optional): Maximum number of attempts, including the first. Default 3.
 - `getUserAttributes` (function, optional): Extract user attributes from request
 - `getContextAttributes` (function, optional): Extract context attributes from request
-- `logger` (Logger, optional): Custom logger instance. Pass `console` to enable logging.
+- `logger` (Logger, optional): Gets every line of the SDK. Without it the SDK writes its errors to the console, and nothing about a denial by policy.
 - `onDenied` (function, optional): Custom handler for denied access — `(req, res, reason?) => void | Promise<void>`. A custom `onDenied` must finish the response. Its third argument is the server's reason, when available.
 
 #### Methods
@@ -175,7 +175,7 @@ Creates a middleware that checks permissions before allowing access to the route
 - Resolves user and context attributes from the configured `getUserAttributes` / `getContextAttributes`
 - Checks permission before allowing access to the route handler
 - Calls `onDenied` if permission is denied. Its third argument is the server's reason, when available. Without a handler it answers `403` with a fixed body that never carries the reason
-- With a `logger` configured, logs a reasoned denial distinctly from a plain policy deny
+- With a `logger` configured, logs every denial, and one with a reason distinctly from a plain policy deny
 - Works with Express and Node's `http` server
 
 ## Row-level data protection
@@ -183,12 +183,16 @@ Creates a middleware that checks permissions before allowing access to the route
 The client inherits the core SDK's data-protection methods —
 `buildReadCondition` (a SQL condition to AND into your SELECTs),
 `buildWriteChecks` (the pre-state `touchSql` / post-state `resultSql` checks
-to run inside a mutation's transaction, over the ids it targets), and
+to run inside a mutation's transaction, over the ids it targets),
+`buildWriteTemplates` (the checks of an INSERT, an upsert or several operations
+in one transaction, asked for before it), and
 `buildTouchCondition` (a condition to compose into a bulk `UPDATE`/`DELETE`'s
-WHERE clause) — plus the `resolveCreateResultSql` / `substituteIds` helpers.
+WHERE clause, for an `UPDATE` together with the check of the changed rows) —
+plus `substituteIds`, which puts the ids of the rows into a check.
 See the [`arkveil` core README](https://www.npmjs.com/package/arkveil) for the
 full contract: which check exists for CREATE/UPDATE/DELETE and when it runs,
-the two bulk recipes, and the fail-closed semantics.
+the recipes for an upsert, an order with its lines and a bulk change, and the
+fail-closed semantics.
 
 ## License
 

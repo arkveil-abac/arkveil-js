@@ -193,6 +193,65 @@ describe("permissionPoint: three causes, three sets of lines", () => {
   });
 });
 
+const NUMBER = "5b0e6a52-8d0e-4f0b-9a3e-2b1c7d9e4f10";
+
+describe("permissionPoint: the number of the decision in the line of a denial", () => {
+  it.each([
+    [
+      "by policy",
+      { mode: "NORMAL" },
+      "warn [Arkveil] Access denied to action invoices:edit by policy.",
+    ],
+    [
+      "with a reason",
+      { mode: "NORMAL", reason: "DATASOURCE_ERROR" },
+      "warn [Arkveil] Access denied to action invoices:edit with reason DATASOURCE_ERROR: the evaluation was degraded — not an ordinary policy deny (compare against the exported reason constants).",
+    ],
+    [
+      "in another mode",
+      { mode: "MIRROR_STALE" },
+      "warn [Arkveil] Access denied to action invoices:edit in mode MIRROR_STALE. The server either evaluated the policies it last received or denied without evaluating them.",
+    ],
+  ])("ends the line of a denial %s", async (_label, answered, line) => {
+    const denied = { granted: false, ...answered };
+
+    const without = await linesFor(async () => json(denied));
+    const numbered = await linesFor(async () =>
+      json({ ...denied, decisionId: NUMBER }),
+    );
+
+    expect(without.at(-1)).toBe(line);
+    expect(numbered.at(-1)).toBe(`${line} Decision ${NUMBER}.`);
+    expect(numbered.slice(0, -1)).toEqual(without.slice(0, -1));
+  });
+
+  it("leaves out a number that is no string", async () => {
+    expect(
+      await linesFor(
+        async () =>
+          json({ granted: false, mode: "NORMAL", decisionId: ["probe-key"] }),
+        "probe-key",
+        "probe-key",
+      ),
+    ).toEqual([
+      "warn [Arkveil] Access denied to action invoices:edit by policy.",
+    ]);
+  });
+
+  it("shows no key in it", async () => {
+    expect(
+      await linesFor(
+        async () =>
+          json({ granted: false, mode: "NORMAL", decisionId: "probe-key" }),
+        "probe-key",
+        "probe-key",
+      ),
+    ).toEqual([
+      "warn [Arkveil] Access denied to action invoices:edit by policy. Decision [apiKey].",
+    ]);
+  });
+});
+
 describe("permissionPoint: a status that arrived decides", () => {
   const denied =
     "warn [Arkveil] Access denied to action invoices:edit because the permission check did not complete (mode UNAVAILABLE). No policy decision was available.";
@@ -297,5 +356,60 @@ describe("permissionPoint: a status that arrived decides", () => {
       "error [Arkveil] Permission check for action invoices:edit was not sent. apiKey is missing. Set apiKey to your Arkveil API key.",
       denied,
     ]);
+  });
+});
+
+describe("permissionPoint without a logger", () => {
+  async function consoleOf(
+    respond: () => Promise<Response>,
+    getUserAttributes?: () => Record<string, unknown>,
+    secret = API_KEY,
+  ) {
+    answer(respond);
+    const lines: string[] = [];
+    const spies = (["log", "info", "warn", "error"] as const).map((level) =>
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        for (const text of args.flatMap((arg) => textsOf(arg))) {
+          if (text.includes(secret)) leaks.push(text);
+        }
+        lines.push(`${level} ${args.map(String).join(" ")}`);
+      }),
+    );
+    try {
+      const client = new ArkveilNodeClient({
+        serviceUrl: "http://localhost:8080",
+        apiKey: API_KEY,
+        retryAttempts: 1,
+        getUserAttributes,
+        onDenied: () => {},
+      });
+      await client.permissionPoint("invoices:edit")({}, {});
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    return lines;
+  }
+
+  it("writes the error of an extractor to the console without its properties", async () => {
+    const [line, ...others] = await consoleOf(
+      async () => json({ granted: true, mode: "NORMAL" }),
+      () => {
+        throw Object.assign(new Error("the session service answered 500"), {
+          config: { headers: { Authorization: "Bearer session-token" } },
+        });
+      },
+      "session-token",
+    );
+
+    expect(line).toMatch(
+      /^error \[Arkveil\] permissionPoint error: Error: the session service answered 500\n +at /,
+    );
+    expect(others).toEqual([]);
+  });
+
+  it("writes nothing for a denial by policy", async () => {
+    expect(
+      await consoleOf(async () => json({ granted: false, mode: "NORMAL" })),
+    ).toEqual([]);
   });
 });

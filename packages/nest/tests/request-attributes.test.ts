@@ -14,6 +14,11 @@ import {
   createPermissionPoint,
 } from "../dist/index.js";
 
+// The guard hands over the stack of an error. Its first line is the error.
+function lineOf(level: string, args: unknown[]) {
+  return `${level} ${args.map((arg) => String(arg).split("\n    at ")[0]).join(" ")}`;
+}
+
 function httpContext(
   controller: new () => object,
   method: string,
@@ -150,7 +155,7 @@ describe.each([
       for (const level of ["warn", "error"] as const) {
         vi.spyOn(Logger.prototype, level).mockImplementation(
           (...args: any[]) => {
-            lines.push(`${level} ${args.map(String).join(" ")}`);
+            lines.push(lineOf(level, args));
           },
         );
       }
@@ -184,7 +189,7 @@ describe.each([
     const lines: string[] = [];
     for (const level of ["warn", "error"] as const) {
       vi.spyOn(Logger.prototype, level).mockImplementation((...args: any[]) => {
-        lines.push(`${level} ${args.map(String).join(" ")}`);
+        lines.push(lineOf(level, args));
       });
     }
     class Controller {
@@ -211,7 +216,7 @@ describe("the attributes of the user and of the context", () => {
     const lines: string[] = [];
     for (const level of ["warn", "error"] as const) {
       vi.spyOn(Logger.prototype, level).mockImplementation((...args: any[]) => {
-        lines.push(`${level} ${args.map(String).join(" ")}`);
+        lines.push(lineOf(level, args));
       });
     }
     return lines;
@@ -348,7 +353,7 @@ describe("the attributes of the user and of the context", () => {
       for (const level of ["warn", "error"] as const) {
         vi.spyOn(Logger.prototype, level).mockImplementation(
           (...args: any[]) => {
-            lines.push(`${level} ${args.map(String).join(" ")}`);
+            lines.push(lineOf(level, args));
           },
         );
       }

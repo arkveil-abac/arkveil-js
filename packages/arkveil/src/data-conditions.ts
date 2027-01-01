@@ -1,6 +1,7 @@
 /**
  * Types and helpers for the data-protection (row-level security) endpoints:
- * `POST /api/{version}/abac/conditions/read`, `/write`, and `/touch`.
+ * `POST /api/{version}/abac/conditions/read`, `/write`, `/write-templates`,
+ * and `/touch`.
  *
  * The SDK's data-related job is to obtain SQL enforcement artifacts from
  * Arkveil and hand them to the application to apply to its own queries. The
@@ -80,12 +81,12 @@ const WRITE_OPERATIONS: readonly WriteOperation[] = [
 const TOUCH_OPERATIONS: readonly TouchOperation[] = ["UPDATE", "DELETE"];
 
 /**
- * The literal placeholder present in a CREATE `resultSql` — the only response
- * that carries one, because the ids of the inserted rows exist only after the
- * insert and so cannot be inlined server-side. Substitute it with
- * {@link substituteIds} (or {@link resolveCreateResultSql}) before executing.
- * `UPDATE`/`DELETE` checks are rendered over the ids sent in the request, so
- * a placeholder in one of those is a contract violation.
+ * The place for the ids in a check whose rows the server does not know: every
+ * check of `buildWriteTemplates`, and the `resultSql` of a CREATE and of a
+ * bulk UPDATE ({@link BulkUpdateResponse.resultSql}). Fill it with
+ * {@link substituteIds} before executing. The `UPDATE`/`DELETE`
+ * checks of `buildWriteChecks` are rendered over the ids sent in the request,
+ * so a placeholder in one of those is a contract violation.
  */
 export const IDS_PLACEHOLDER = "{{ids}}";
 
@@ -175,6 +176,25 @@ export interface ReadConditionResponse {
    * ({@link CONTRACT_VIOLATION}). Apply the condition as returned either way.
    */
   reason?: string;
+  /**
+   * The revision of the model that decided. Absent from an older server and
+   * from a store without a model. Compare it only between answers with the
+   * same `store`.
+   */
+  revision?: number;
+  /**
+   * The store of the model that decided. Treat it as text. `revision` counts
+   * the changes of this store alone, so the two together name one model.
+   * Absent from an older server, from a store without a model, and when the
+   * SDK itself denied.
+   */
+  store?: string;
+  /**
+   * The number of this decision. The log of the server has it too. Write it
+   * into your log beside what you then did. Absent from an older server and
+   * when the SDK itself denied.
+   */
+  decisionId?: string;
 }
 
 export interface TouchConditionRequest<
@@ -200,13 +220,37 @@ export interface TouchConditionResponse {
    * like a read condition — AND it into the bulk statement's WHERE clause.
    * Rows outside the subject's touch union are simply not touched; that
    * narrowing is deliberate and visible in the query. `FALSE` is a normal
-   * response (empty union ⇒ zero rows affected), not an error.
+   * response (empty union ⇒ zero rows affected), not an error. A `FALSE` with
+   * a {@link reason} is no decision: stop before the statement.
    */
   touchCondition: string;
+  /**
+   * The check of the changed rows, present for `UPDATE` and absent for
+   * `DELETE`. See {@link BulkUpdateResponse.resultSql}.
+   */
+  resultSql?: string;
   /** See {@link ReadConditionResponse.mode}. */
   mode: string;
   /** See {@link ReadConditionResponse.reason}. */
   reason?: string;
+  /** See {@link ReadConditionResponse.revision}. */
+  revision?: number;
+  /** See {@link ReadConditionResponse.store}. */
+  store?: string;
+  /** See {@link ReadConditionResponse.decisionId}. */
+  decisionId?: string;
+}
+
+/** The touch answer for an `UPDATE`, which always has its second part. */
+export interface BulkUpdateResponse extends TouchConditionResponse {
+  /**
+   * The check of the changed rows. It comes from the same model as
+   * {@link touchCondition} and carries the {@link IDS_PLACEHOLDER} template.
+   * Fill it with {@link substituteIds}, run it after the UPDATE in the same
+   * transaction, and roll back unless it returns `true`. {@link DENY_SQL}
+   * here means that Arkveil gave no decision: stop before the UPDATE.
+   */
+  resultSql: string;
 }
 
 export interface WriteChecksRequest<
@@ -240,9 +284,9 @@ export interface WriteChecksResponse {
    * for `UPDATE` and `DELETE`, absent for `CREATE`. Run it **before** the
    * mutation statement, inside its transaction, and roll back on `false`.
    *
-   * Never run it after the fact — for a bulk update composed with
-   * {@link TouchConditionResponse.touchCondition}, the pre-state it checks no
-   * longer exists and it would deny legitimate updates.
+   * Never run it after the fact: the pre-state it checks no longer exists, so
+   * it would deny legitimate updates. A bulk update has its own check in
+   * {@link TouchConditionResponse.resultSql}.
    */
   touchSql?: string;
   /**
@@ -252,13 +296,104 @@ export interface WriteChecksResponse {
    * it **after** the mutation statement, in the same transaction, and roll
    * back on `false`. On `CREATE` it carries the {@link IDS_PLACEHOLDER}
    * template — fill it with the inserted rows' ids via
-   * {@link resolveCreateResultSql}.
+   * {@link substituteIds}.
    */
   resultSql?: string;
   /** See {@link ReadConditionResponse.mode}. */
   mode: string;
   /** See {@link ReadConditionResponse.reason}. */
   reason?: string;
+  /** See {@link ReadConditionResponse.revision}. */
+  revision?: number;
+  /** See {@link ReadConditionResponse.store}. */
+  store?: string;
+  /** See {@link ReadConditionResponse.decisionId}. */
+  decisionId?: string;
+}
+
+/**
+ * The checks of each operation. Each one carries the {@link IDS_PLACEHOLDER}
+ * template or is {@link DENY_SQL}, and returns one boolean once
+ * {@link substituteIds} filled it.
+ */
+export interface WriteTemplates {
+  create: {
+    /** Run it right **after** the INSERT, over the ids that it returned. */
+    resultSql: string;
+  };
+  update: {
+    /** Run it **before** the UPDATE, over the ids that the UPDATE names. */
+    touchSql: string;
+    /** Run it right **after** the UPDATE, over the same ids. */
+    resultSql: string;
+  };
+  delete: {
+    /** Run it **before** the DELETE, over the ids that the DELETE names. */
+    touchSql: string;
+  };
+}
+
+export interface WriteTemplatesRequest<
+  TUser extends Record<string, any> = Record<string, any>,
+  TContext extends Record<string, any> = Record<string, any>,
+  TOperations extends readonly WriteOperation[] = readonly WriteOperation[],
+> {
+  /** `datasource.schema.table` — normalized (trim + lowercase) before sending. */
+  datasetCode: string;
+  user: TUser;
+  context: TContext;
+  /**
+   * What the transaction does to this dataset, one to three operations. The
+   * request takes no ids: they go into the checks in your application.
+   */
+  operations: TOperations;
+}
+
+/** `true` when the list has `TOperation` for certain, whatever it is at run time. */
+type Names<
+  TOperations extends readonly unknown[],
+  TOperation extends WriteOperation,
+> = TOperations extends readonly [infer First, ...infer Rest]
+  ? [First] extends [TOperation]
+    ? true
+    : Names<Rest, TOperation>
+  : false;
+
+type NamedOperation<TOperations extends readonly WriteOperation[]> = {
+  [TOperation in WriteOperation]: [Names<TOperations, TOperation>] extends [
+    true,
+  ]
+    ? TOperation
+    : never;
+}[WriteOperation];
+
+/**
+ * The checks of the operations you asked for. The type follows `operations`:
+ * a list written in the call gives a member for each of its operations and no
+ * other. A member is optional when the type of the list does not say whether
+ * its operation is there. An absent member means that you did not ask for this
+ * operation, and never that it needs no check.
+ */
+export type WriteTemplatesResponse<
+  TOperations extends readonly WriteOperation[] = readonly WriteOperation[],
+> = Pick<WriteTemplates, Lowercase<NamedOperation<TOperations>>> &
+  Partial<Pick<WriteTemplates, Lowercase<TOperations[number]>>> &
+  WriteTemplatesDecision;
+
+export interface WriteTemplatesDecision {
+  /** See {@link ReadConditionResponse.mode}. */
+  mode: string;
+  /**
+   * See {@link ReadConditionResponse.reason}. It can belong to one check of
+   * several. A check that is {@link DENY_SQL} is no decision.
+   */
+  reason?: string;
+  /** See {@link ReadConditionResponse.revision}. */
+  revision?: number;
+  /** See {@link ReadConditionResponse.store}. */
+  store?: string;
+  /** See {@link ReadConditionResponse.decisionId}. */
+  decisionId?: string;
 }
 
 /**
@@ -285,7 +420,7 @@ export function prepareWriteChecksIds(
     if (ids !== undefined) {
       throw new Error(
         "ids must not be sent with CREATE — the inserted rows' ids exist only after the insert; " +
-          "substitute them into resultSql with resolveCreateResultSql instead.",
+          "substitute them into resultSql with substituteIds instead.",
       );
     }
     return undefined;
@@ -481,18 +616,199 @@ export function applyWriteChecksContract(
   };
 }
 
+/** The deny-everything touch response, shaped with the fields that the operation has. */
+export function denyTouchCondition(
+  operation: TouchOperation,
+  mode: string,
+  reason?: string,
+): TouchConditionResponse {
+  return {
+    touchCondition: DENY_CONDITION,
+    ...(operation === "UPDATE" ? { resultSql: DENY_SQL } : {}),
+    mode,
+    ...(reason !== undefined ? { reason } : {}),
+  };
+}
+
 /**
- * Substitute the `{{ids}}` placeholder in a SQL template with the given
- * primary-key values, rendered as properly escaped SQL string literals
- * (PostgreSQL coerces them to the column's type).
+ * Hold the touch response to the contract for the operation asked about. The
+ * `resultSql` of an `UPDATE` carries the `{{ids}}` template exactly once.
+ * Without a template and with a `reason` it is the server's own denial: both
+ * parts deny, with the server's `reason` and `mode`. Any other count is a
+ * violation, and both parts deny. A phase that `DELETE` does not have is
+ * dropped.
  *
- * Only a `CREATE` `resultSql` carries the template — see
- * {@link resolveCreateResultSql}, which applies this helper and handles the
- * deny cases. `UPDATE`/`DELETE` checks arrive with their ids already inlined.
+ * @returns the response to hand back, and the violation to log (if any).
+ * @throws Error when an `UPDATE` answer has no `resultSql`. The server is
+ *   older than this SDK, and a denial would read as "nothing to do".
+ */
+export function applyTouchConditionContract(
+  operation: TouchOperation,
+  datasetCode: string,
+  response: TouchConditionResponse,
+): { response: TouchConditionResponse; violation?: string } {
+  const mode = response.mode ?? MODE_UNAVAILABLE;
+  if (typeof response.touchCondition !== "string") {
+    return {
+      response: denyTouchCondition(operation, mode, CONTRACT_VIOLATION),
+      violation: "the response is missing touchCondition",
+    };
+  }
+
+  if (operation === "DELETE") {
+    if (response.resultSql === undefined) return { response };
+    const { resultSql: _, ...trimmed } = response;
+    return {
+      response: trimmed,
+      violation: "DELETE returned an unexpected resultSql. The SDK ignored it",
+    };
+  }
+
+  if (typeof response.resultSql !== "string") {
+    throw new Error(
+      `The answer for a bulk UPDATE of ${datasetCode} has no resultSql, the check of the changed rows. ` +
+        "The server is older than this SDK. Upgrade it, or select the ids first and call buildWriteChecks.",
+    );
+  }
+  const templates = countTemplates(response.resultSql);
+  if (templates === 1) return { response };
+  if (templates === 0 && response.reason) {
+    return {
+      response: {
+        ...response,
+        touchCondition: DENY_CONDITION,
+        resultSql: DENY_SQL,
+      },
+    };
+  }
+  return {
+    response: denyTouchCondition(
+      operation,
+      mode,
+      response.reason || CONTRACT_VIOLATION,
+    ),
+    violation: `UPDATE resultSql contains ${templates} ${IDS_PLACEHOLDER} templates. It must contain exactly one`,
+  };
+}
+
+/**
+ * The operations of a write-templates request, each once.
+ *
+ * @throws Error when it is no list, an empty one, or has anything but an
+ *   operation in it (the server answers 400).
+ */
+export function prepareOperations(
+  operations: readonly WriteOperation[],
+): WriteOperation[] {
+  const named = new Set(operations);
+  const known = WRITE_OPERATIONS.filter((operation) => named.has(operation));
+  if (known.length === 0 || known.length !== named.size) {
+    throw new Error(
+      `operations must name one or more of ${WRITE_OPERATIONS.join(", ")} and nothing else: ${JSON.stringify(operations)}`,
+    );
+  }
+  return known;
+}
+
+type RowChecks = { touchSql?: string; resultSql?: string };
+type AnyWriteTemplates = Partial<Record<keyof WriteTemplates, RowChecks>> &
+  WriteTemplatesDecision;
+
+const CHECKS_OF: Record<WriteOperation, readonly (keyof RowChecks)[]> = {
+  CREATE: ["resultSql"],
+  UPDATE: ["touchSql", "resultSql"],
+  DELETE: ["touchSql"],
+};
+
+function memberOf(operation: WriteOperation) {
+  return operation.toLowerCase() as keyof WriteTemplates;
+}
+
+/** The deny-everything response, with each check that the operations have. */
+export function denyWriteTemplates(
+  operations: readonly WriteOperation[],
+  mode: string,
+  reason?: string,
+): AnyWriteTemplates {
+  const response: AnyWriteTemplates = {
+    mode,
+    ...(reason !== undefined ? { reason } : {}),
+  };
+  for (const operation of operations) {
+    response[memberOf(operation)] = Object.fromEntries(
+      CHECKS_OF[operation].map((check) => [check, DENY_SQL]),
+    );
+  }
+  return response;
+}
+
+/**
+ * Hold each check of the answer to the contract by itself: it carries the
+ * `{{ids}}` template exactly once, or it is {@link DENY_SQL} in an answer with
+ * a `reason`, which is the server's own denial. Anything else denies the whole
+ * answer: a missing check, another text, a check that the operation should not
+ * have, because the application would not run it. The `reason` can belong to
+ * another check, so it excuses nothing more. An operation that was not asked
+ * for is left out.
+ *
+ * @returns the response to hand back, and the violation to log (if any).
+ */
+export function applyWriteTemplatesContract(
+  operations: readonly WriteOperation[],
+  answer: AnyWriteTemplates,
+): { response: AnyWriteTemplates; violation?: string } {
+  const { create: _c, update: _u, delete: _d, ...decision } = answer;
+  const response: AnyWriteTemplates = decision;
+  for (const operation of operations) {
+    const member = memberOf(operation);
+    const checks: RowChecks = {};
+    for (const check of ["touchSql", "resultSql"] as const) {
+      const sql: unknown = answer[member]?.[check];
+      const defect = CHECKS_OF[operation].includes(check)
+        ? defectOf(sql, answer.reason)
+        : typeof sql === "string"
+          ? `is no check of ${operation}`
+          : undefined;
+      if (defect !== undefined) {
+        return {
+          response: denyWriteTemplates(
+            operations,
+            answer.mode ?? MODE_UNAVAILABLE,
+            CONTRACT_VIOLATION,
+          ),
+          violation: `${member}.${check} ${defect}`,
+        };
+      }
+      if (typeof sql === "string") checks[check] = sql;
+    }
+    response[member] = checks;
+  }
+  return { response };
+}
+
+/** What is wrong with a check that the operation has, or `undefined`. */
+function defectOf(sql: unknown, reason: string | undefined) {
+  if (typeof sql !== "string") return "is missing";
+  if (sql === DENY_SQL && reason) return undefined;
+  const templates = countTemplates(sql);
+  if (templates === 1) return undefined;
+  return `contains ${templates} ${IDS_PLACEHOLDER} templates. It must contain exactly one`;
+}
+
+/**
+ * Put the ids of the rows in the place of `{{ids}}` in a check, as properly
+ * escaped SQL string literals (PostgreSQL coerces them to the column's type).
+ *
+ * A check of `buildWriteTemplates` has this place or is {@link DENY_SQL}. The
+ * same goes for the `resultSql` of a CREATE and of a bulk UPDATE. The checks of
+ * `buildWriteChecks` for `UPDATE`/`DELETE` arrive with their ids inlined.
+ *
+ * Given {@link DENY_SQL} it returns {@link DENY_SQL}: Arkveil gave no
+ * decision, and the check of your application then rolls back.
  *
  * @throws Error when `ids` is empty (an `IN ()` list is not valid SQL — with
  *   no rows touched there is nothing to check), when an id is not a
- *   string, a bigint or a safe integer, or when the SQL contains
+ *   string, a bigint or a safe integer, or when any other SQL contains
  *   the placeholder not exactly once.
  */
 export function substituteIds(
@@ -501,19 +817,21 @@ export function substituteIds(
 ): string {
   if (ids.length === 0) {
     throw new Error(
-      "substituteIds requires at least one id — with no rows touched there is nothing to check.",
+      "substituteIds requires at least one id. A statement that changes no row has nothing to check, so skip the check.",
     );
   }
   assertIds(ids);
+  if (sql === DENY_SQL) return DENY_SQL;
   const templates = countTemplates(sql);
   if (templates === 0) {
     throw new Error(
-      `sql contains no ${IDS_PLACEHOLDER} placeholder — it is only present on a CREATE resultSql.`,
+      `sql contains no ${IDS_PLACEHOLDER} placeholder. The checks of buildWriteTemplates have one, and so does the resultSql of a CREATE and of a bulk UPDATE. ` +
+        "The checks of buildWriteChecks for UPDATE and DELETE hold their ids already.",
     );
   }
   if (templates > 1) {
     throw new Error(
-      `sql contains ${templates} ${IDS_PLACEHOLDER} templates — a CREATE resultSql carries exactly one.`,
+      `sql contains ${templates} ${IDS_PLACEHOLDER} templates. A check carries exactly one.`,
     );
   }
   const literals = ids

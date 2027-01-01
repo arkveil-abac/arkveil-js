@@ -1,6 +1,14 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { Arkveil } from "../src/arkveil";
-import { MODE_NO_OP, resolveCreateResultSql } from "../src/data-conditions";
+import {
+  DENY_CONDITION,
+  DENY_SQL,
+  MODE_NO_OP,
+  MODE_UNAVAILABLE,
+  resolveCreateResultSql,
+  substituteIds,
+  type TouchConditionResponse,
+} from "../src/data-conditions";
 
 /**
  * The mutation recipes an application follows with the artifacts the SDK
@@ -275,6 +283,35 @@ describe("named-rows recipes", () => {
 });
 
 describe("bulk recipes (conditions/touch)", () => {
+  // The stop and the recipes of the README, with the words of a fake database.
+  function decided({
+    touchCondition,
+    resultSql,
+    mode,
+    reason,
+  }: TouchConditionResponse) {
+    return !(
+      mode === MODE_UNAVAILABLE ||
+      resultSql === DENY_SQL ||
+      (touchCondition === DENY_CONDITION && reason)
+    );
+  }
+
+  async function bulkDelete(tx: FakeTx) {
+    const touch = await makeClient().buildTouchCondition({
+      datasetCode: DATASET,
+      user: USER,
+      context: {},
+      alias: "p",
+      operation: "DELETE",
+    });
+    if (!decided(touch)) return "no decision";
+    await tx.run(
+      `DELETE FROM payments p WHERE p.status = 'draft' AND (${touch.touchCondition})`,
+    );
+    return tx.commit();
+  }
+
   it("DELETE: composing the touch condition into WHERE is the whole recipe", async () => {
     const fetchMock = vi.fn(async (url: string) =>
       jsonResponse({ touchCondition: `"p"."owner_id" = 'u1'`, mode: "NORMAL" }),
@@ -282,18 +319,7 @@ describe("bulk recipes (conditions/touch)", () => {
     vi.stubGlobal("fetch", fetchMock);
     const tx = new FakeTx();
 
-    const { touchCondition } = await makeClient().buildTouchCondition({
-      datasetCode: DATASET,
-      user: USER,
-      context: {},
-      alias: "p",
-      operation: "DELETE",
-    });
-    await tx.run(
-      `DELETE FROM payments p WHERE p.status = 'draft' AND (${touchCondition})`,
-    );
-    tx.commit();
-
+    expect(await bulkDelete(tx)).toBe("committed");
     expect(tx.statements).toEqual([
       `DELETE FROM payments p WHERE p.status = 'draft' AND ("p"."owner_id" = 'u1')`,
     ]);
@@ -304,120 +330,198 @@ describe("bulk recipes (conditions/touch)", () => {
     );
   });
 
-  it("UPDATE: compose, RETURNING ids, then run the post-state check only", async () => {
-    const fetchMock = vi.fn(async (url: string) =>
-      url.endsWith("/touch")
-        ? jsonResponse({
-            touchCondition: `"p"."owner_id" = 'u1'`,
-            mode: "NORMAL",
-          })
-        : jsonResponse({
-            touchSql: "SELECT touch_ok()",
-            resultSql: "SELECT result_ok()",
-            mode: "NORMAL",
-          }),
-    );
-    vi.stubGlobal("fetch", fetchMock);
-    const tx = new FakeTx();
-    const arkveil = makeClient();
-
-    const { touchCondition } = await arkveil.buildTouchCondition({
+  async function bulkUpdate(
+    tx: FakeTx,
+    updatedIds: string[],
+    rowCount = updatedIds.length,
+  ) {
+    const touch = await makeClient().buildTouchCondition({
       datasetCode: DATASET,
       user: USER,
       context: {},
       alias: "p",
       operation: "UPDATE",
     });
+    if (!decided(touch)) return "no decision";
     await tx.run(
-      `UPDATE payments p SET amount = 10 WHERE p.status = 'draft' AND (${touchCondition}) RETURNING p.id`,
+      `UPDATE public.payments p SET amount = 10 WHERE p.status = 'draft' AND (${touch.touchCondition}) RETURNING p.id`,
     );
-    const updatedIds = ["42", "43"];
-    const { resultSql } = await arkveil.buildWriteChecks({
-      datasetCode: DATASET,
-      user: USER,
-      context: {},
-      operation: "UPDATE",
-      ids: updatedIds,
-    });
-    (await tx.check(resultSql!)) ? tx.commit() : tx.rollback();
+    if (rowCount !== updatedIds.length) return tx.rollback();
+    if (updatedIds.length === 0) return tx.commit();
+    return (await tx.check(substituteIds(touch.resultSql, updatedIds)))
+      ? tx.commit()
+      : tx.rollback();
+  }
 
-    // The pre-state check is never run post-hoc: the state it judges is gone.
+  function answers(body: object) {
+    const fetchMock = vi.fn(async (_url: string) =>
+      jsonResponse({ mode: "NORMAL", ...body }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  const UPDATE = `UPDATE public.payments p SET amount = 10 WHERE p.status = 'draft' AND ("p"."owner_id" = 'u1') RETURNING p.id`;
+  const bothParts = {
+    touchCondition: `"p"."owner_id" = 'u1'`,
+    resultSql: "SELECT result_ok({{ids}})",
+  };
+
+  it("UPDATE: both parts come from one answer", async () => {
+    const fetchMock = answers(bothParts);
+    const tx = new FakeTx();
+
+    expect(await bulkUpdate(tx, ["42", "o'brien"])).toBe("committed");
     expect(tx.statements).toEqual([
-      `UPDATE payments p SET amount = 10 WHERE p.status = 'draft' AND ("p"."owner_id" = 'u1') RETURNING p.id`,
-      "SELECT result_ok()",
+      UPDATE,
+      "SELECT result_ok('42', 'o''brien')",
     ]);
-    expect(tx.statements).not.toContain("SELECT touch_ok()");
-    expect(tx.committed).toBe(true);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "http://api.test/api/v1/abac/conditions/touch",
+    ]);
   });
 
   it("UPDATE: a false post-state check rolls the whole bulk update back", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) =>
-        url.endsWith("/touch")
-          ? jsonResponse({ touchCondition: "TRUE", mode: "NORMAL" })
-          : jsonResponse({
-              touchSql: "SELECT touch_ok()",
-              resultSql: "SELECT result_ok()",
-              mode: "NORMAL",
-            }),
-      ),
-    );
+    answers(bothParts);
     const tx = new FakeTx(() => false);
-    const arkveil = makeClient();
 
-    const { touchCondition } = await arkveil.buildTouchCondition({
-      datasetCode: DATASET,
-      user: USER,
-      context: {},
-      operation: "UPDATE",
-    });
-    await tx.run(`UPDATE payments SET amount = 10 WHERE (${touchCondition})`);
-    const { resultSql } = await arkveil.buildWriteChecks({
-      datasetCode: DATASET,
-      user: USER,
-      context: {},
-      operation: "UPDATE",
-      ids: ["42"],
-    });
-    if (!(await tx.check(resultSql!))) tx.rollback();
-
-    expect(tx.rolledBack).toBe(true);
+    expect(await bulkUpdate(tx, ["42"])).toBe("rolled back");
   });
 
-  it("UPDATE: an empty RETURNING set asks for no checks at all", async () => {
-    const fetchMock = vi.fn(async () =>
-      jsonResponse({ touchCondition: "FALSE", mode: "NORMAL" }),
+  it("UPDATE: no returned row needs no check, and a changed row that is not returned rolls back", async () => {
+    answers(bothParts);
+    const tx = new FakeTx();
+
+    expect(await bulkUpdate(tx, [])).toBe("committed");
+    expect(await bulkUpdate(tx, [], 3)).toBe("rolled back");
+    expect(tx.statements).toEqual([UPDATE, UPDATE]);
+  });
+
+  it("without a decision no statement runs", async () => {
+    const tx = new FakeTx();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new Error("connection refused");
+      }),
     );
+    expect(await bulkUpdate(tx, [])).toBe("no decision");
+    expect(await bulkDelete(tx)).toBe("no decision");
+
+    answers({
+      touchCondition: "FALSE",
+      resultSql: "SELECT FALSE",
+      reason: "METADATA_MISSING",
+    });
+    expect(await bulkUpdate(tx, [])).toBe("no decision");
+
+    answers({ touchCondition: "FALSE", reason: "METADATA_MISSING" });
+    expect(await bulkDelete(tx)).toBe("no decision");
+
+    // The policies of the condition broke, those of the check did not.
+    const broken = { touchCondition: "FALSE", reason: "EVALUATION_ERROR" };
+    answers({ ...broken, resultSql: bothParts.resultSql });
+    expect(await bulkUpdate(tx, [])).toBe("no decision");
+    answers(broken);
+    expect(await bulkDelete(tx)).toBe("no decision");
+
+    expect(tx.statements).toEqual([]);
+  });
+
+  it("a decision goes on: no policy admits the user, a model is stale, a filter broke beside one that holds", async () => {
+    const { resultSql, touchCondition } = bothParts;
+    for (const answer of [
+      { touchCondition: "FALSE" },
+      { touchCondition, mode: "MIRROR_STALE" },
+      { touchCondition, reason: "EVALUATION_ERROR" },
+    ]) {
+      const tx = new FakeTx();
+      answers({ ...answer, resultSql });
+      expect(await bulkUpdate(tx, [])).toBe("committed");
+      answers(answer);
+      expect(await bulkDelete(tx)).toBe("committed");
+      expect(tx.statements).toHaveLength(2);
+    }
+  });
+});
+
+describe("several operations in one transaction (conditions/write-templates)", () => {
+  // The order of the README, with the words of a fake database.
+  async function save(tx: FakeTx, addedIds: number[], removedIds: number[]) {
+    const checks = await makeClient().buildWriteTemplates({
+      datasetCode: "shop.public.order_line",
+      user: USER,
+      context: {},
+      operations: ["CREATE", "DELETE"],
+    });
+    if (addedIds.length > 0) {
+      await tx.run("INSERT");
+      const { resultSql } = checks.create;
+      if (!(await tx.check(substituteIds(resultSql, addedIds)))) {
+        return tx.rollback();
+      }
+    }
+    if (removedIds.length > 0) {
+      const { touchSql } = checks.delete;
+      if (!(await tx.check(substituteIds(touchSql, removedIds)))) {
+        return tx.rollback();
+      }
+      await tx.run("DELETE");
+    }
+    return tx.commit();
+  }
+
+  const answer = {
+    create: { resultSql: "SELECT added({{ids}})" },
+    delete: { touchSql: "SELECT removable({{ids}})" },
+    mode: "NORMAL",
+  };
+
+  it("one answer has the checks of both statements", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(answer));
     vi.stubGlobal("fetch", fetchMock);
     const tx = new FakeTx();
-    const arkveil = makeClient();
 
-    const { touchCondition } = await arkveil.buildTouchCondition({
-      datasetCode: DATASET,
-      user: USER,
-      context: {},
-      operation: "UPDATE",
-    });
-    // An empty touch union renders FALSE: the statement affects zero rows.
-    await tx.run(
-      `UPDATE payments SET amount = 10 WHERE (${touchCondition}) RETURNING id`,
-    );
-    const updatedIds: string[] = [];
-    const checks = await arkveil.buildWriteChecks({
-      datasetCode: DATASET,
-      user: USER,
-      context: {},
-      operation: "UPDATE",
-      ids: updatedIds,
-    });
-    tx.commit();
-
-    expect(checks.mode).toBe(MODE_NO_OP);
-    expect(checks.resultSql).toBeUndefined();
-    expect(fetchMock).toHaveBeenCalledTimes(1); // touch only
+    expect(await save(tx, [7], [1, 2])).toBe("committed");
     expect(tx.statements).toEqual([
-      "UPDATE payments SET amount = 10 WHERE (FALSE) RETURNING id",
+      "INSERT",
+      "SELECT added('7')",
+      "SELECT removable('1', '2')",
+      "DELETE",
     ]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("a false check stops before the next statement", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse(answer)),
+    );
+    const tx = new FakeTx((sql) => !sql.includes("removable"));
+
+    expect(await save(tx, [7], [1])).toBe("rolled back");
+    expect(tx.statements).not.toContain("DELETE");
+  });
+
+  it.each([
+    ["a stopped server", () => Promise.reject(new Error("refused"))],
+    ["an older server", async () => jsonResponse({}, 404)],
+    [
+      "a server without the dataset",
+      async () =>
+        jsonResponse({
+          create: { resultSql: DENY_SQL },
+          delete: { touchSql: DENY_SQL },
+          mode: "NORMAL",
+          reason: "METADATA_MISSING",
+        }),
+    ],
+  ])("%s ends in a false check, and nothing stays", async (_label, respond) => {
+    vi.stubGlobal("fetch", vi.fn(respond));
+    const tx = new FakeTx((sql) => sql !== DENY_SQL);
+
+    expect(await save(tx, [7], [])).toBe("rolled back");
+    expect(await save(tx, [], [1])).toBe("rolled back");
+    expect(tx.statements).toEqual(["INSERT", DENY_SQL, DENY_SQL]);
   });
 });

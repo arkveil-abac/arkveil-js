@@ -184,6 +184,18 @@ describe("an apiKey that cannot be a header value", () => {
       { touchCondition: "FALSE", mode: "UNAVAILABLE" },
       `error [Arkveil] Touch condition request for dataset billing.public.invoices was not sent. ${refused}`,
     ],
+    [
+      "write templates",
+      (arkveil: Arkveil) =>
+        arkveil.buildWriteTemplates({
+          datasetCode: "billing.public.invoices",
+          user: {},
+          context: {},
+          operations: ["DELETE"],
+        }),
+      { delete: { touchSql: "SELECT FALSE" }, mode: "UNAVAILABLE" },
+      `error [Arkveil] Write templates request for dataset billing.public.invoices was not sent. ${refused}`,
+    ],
   ])("finds it before %s", async (_label, call, denied, line) => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
@@ -785,6 +797,35 @@ describe("what the SDK prints about a request", () => {
     ]);
   });
 
+  it("replaces the key in the number of a decision", async () => {
+    answer(
+      JSON.stringify({
+        readCondition: '"owner" = 1',
+        mode: "NORMAL",
+        reason: "DATASOURCE_ERROR",
+        decisionId: "probe-key",
+      }),
+      200,
+      "OK",
+    );
+    const { lines, logger } = linesLogger("probe-key");
+
+    const read = await client(
+      logger,
+      undefined,
+      "probe-key",
+    ).buildReadCondition({
+      datasetCode: "billing.public.invoices",
+      user: {},
+      context: {},
+    });
+
+    expect(read.decisionId).toBe("[apiKey]");
+    expect(lines).toEqual([
+      "warn [Arkveil] Read condition for dataset billing.public.invoices reported DATASOURCE_ERROR. Check the server log for decision [apiKey].",
+    ]);
+  });
+
   it("replaces the key before the cut at 200 characters", async () => {
     answer(
       JSON.stringify({ detail: `${"x".repeat(195)}${API_KEY} and more` }),
@@ -1251,6 +1292,19 @@ describe("an answer whose mode or reason is not of the contract's type", () => {
         reason: "CONTRACT_VIOLATION",
       },
     ],
+    [
+      "write templates with a mode that is an object",
+      (arkveil: Arkveil) =>
+        arkveil.buildWriteTemplates({ ...readRequest, operations: ["DELETE"] }),
+      '{"delete":{"touchSql":"SELECT ok({{ids}})"},"mode":{"text":"probe-key"}}',
+      "Write templates request",
+      "mode",
+      {
+        delete: { touchSql: "SELECT FALSE" },
+        mode: "UNAVAILABLE",
+        reason: "CONTRACT_VIOLATION",
+      },
+    ],
   ])(
     "takes %s for a contract violation, and prints nothing of it",
     async (_label, call, body, subject, member, denied) => {
@@ -1296,5 +1350,281 @@ describe("an answer whose mode or reason is not of the contract's type", () => {
 
     expect(result).toEqual(body);
     expect(lines).toEqual([]);
+  });
+});
+
+describe("the number of a decision", () => {
+  const NUMBER = "5b0e6a52-8d0e-4f0b-9a3e-2b1c7d9e4f10";
+  const asked = {
+    datasetCode: "billing.public.invoices",
+    user: { id: "u-42" },
+    context: {},
+  };
+  const calls = [
+    [
+      "Read condition",
+      { readCondition: "FALSE" },
+      (arkveil: Arkveil) => arkveil.buildReadCondition(asked),
+    ],
+    [
+      "Touch condition",
+      { touchCondition: "FALSE" },
+      (arkveil: Arkveil) =>
+        arkveil.buildTouchCondition({ ...asked, operation: "DELETE" }),
+    ],
+    [
+      "Write checks",
+      { touchSql: "SELECT FALSE" },
+      (arkveil: Arkveil) =>
+        arkveil.buildWriteChecks({
+          ...asked,
+          operation: "DELETE",
+          ids: ["inv-1"],
+        }),
+    ],
+    [
+      "Write templates",
+      { delete: { touchSql: "SELECT FALSE" } },
+      (arkveil: Arkveil) =>
+        arkveil.buildWriteTemplates({ ...asked, operations: ["DELETE"] }),
+    ],
+  ] as const;
+
+  it.each(calls)(
+    "stands in the line that sends a person to the log: %s",
+    async (name, sql, call) => {
+      const body = {
+        ...sql,
+        mode: "NORMAL",
+        reason: "DATASOURCE_ERROR",
+        revision: 41,
+        decisionId: NUMBER,
+      };
+      answer(JSON.stringify(body), 200, "OK");
+      const { lines, logger } = linesLogger();
+
+      expect(await call(client(logger))).toEqual(body);
+      expect(lines).toEqual([
+        `warn [Arkveil] ${name} for dataset billing.public.invoices reported DATASOURCE_ERROR. Check the server log for decision ${NUMBER}.`,
+      ]);
+    },
+  );
+
+  it.each(calls)(
+    "stands in the line of a denial for a missing dataset: %s",
+    async (name, sql, call) => {
+      const line = `error [Arkveil] ${name} for dataset billing.public.invoices denied with reason METADATA_MISSING. The server could not find usable dataset metadata. Check the dataset registration and the runtime mirror.`;
+      for (const [decisionId, end] of [
+        [NUMBER, ` Decision ${NUMBER}.`],
+        [undefined, ""],
+        [null, ""],
+        [7, ""],
+      ] as const) {
+        const body = {
+          ...sql,
+          mode: "NORMAL",
+          reason: "METADATA_MISSING",
+          decisionId,
+        };
+        answer(JSON.stringify(body), 200, "OK");
+        const { lines, logger } = linesLogger();
+
+        expect(await call(client(logger))).toEqual(body);
+        expect(lines).toEqual([line + end]);
+      }
+    },
+  );
+
+  it.each(calls)(
+    "is not looked for when the answer has none: %s",
+    async (name, sql, call) => {
+      for (const decisionId of [undefined, null, 7]) {
+        const body = {
+          ...sql,
+          mode: "NORMAL",
+          reason: "DATASOURCE_ERROR",
+          decisionId,
+        };
+        answer(JSON.stringify(body), 200, "OK");
+        const { lines, logger } = linesLogger();
+
+        expect(await call(client(logger))).toEqual(body);
+        expect(lines).toEqual([
+          `warn [Arkveil] ${name} for dataset billing.public.invoices reported DATASOURCE_ERROR. Check the server log.`,
+        ]);
+      }
+    },
+  );
+
+  it("does not stand in an answer that the SDK made itself", async () => {
+    answer(
+      JSON.stringify({ mode: "NORMAL", revision: 41, decisionId: NUMBER }),
+      200,
+      "OK",
+    );
+    const { logger } = linesLogger();
+
+    for (const [, , call] of calls) {
+      const made = await call(client(logger));
+      expect(made.reason).toBe("CONTRACT_VIOLATION");
+      expect(made).not.toHaveProperty("decisionId");
+      expect(made).not.toHaveProperty("revision");
+    }
+  });
+});
+
+describe("the lines of a bulk UPDATE", () => {
+  const X2 = (count: number) =>
+    `error [Arkveil] Touch condition for dataset billing.public.invoices violates the contract: UPDATE resultSql contains ${count} {{ids}} templates. It must contain exactly one. Denying rather than proceeding unchecked.`;
+
+  async function linesOf(body: object, operation: "UPDATE" | "DELETE") {
+    answer(JSON.stringify({ mode: "NORMAL", ...body }), 200, "OK");
+    const { lines, logger } = linesLogger();
+    const result = await client(logger).buildTouchCondition({
+      datasetCode: "billing.public.invoices",
+      user: {},
+      context: {},
+      operation,
+    });
+    return { lines, result };
+  }
+
+  it("name a check without a template and without a reason", async () => {
+    const { lines, result } = await linesOf(
+      { touchCondition: "TRUE", resultSql: "SELECT TRUE" },
+      "UPDATE",
+    );
+
+    expect(lines).toEqual([X2(0)]);
+    expect(result.reason).toBe("CONTRACT_VIOLATION");
+  });
+
+  it("name a check with two templates, and the server's reason as before", async () => {
+    const { lines, result } = await linesOf(
+      {
+        touchCondition: "TRUE",
+        resultSql: "SELECT ok({{ids}}, {{ids}})",
+        reason: "EVALUATION_ERROR",
+      },
+      "UPDATE",
+    );
+
+    expect(lines).toEqual([
+      X2(2),
+      "warn [Arkveil] Touch condition for dataset billing.public.invoices reported EVALUATION_ERROR. Check the server log.",
+    ]);
+    expect(result).toEqual({
+      touchCondition: "FALSE",
+      resultSql: "SELECT FALSE",
+      mode: "NORMAL",
+      reason: "EVALUATION_ERROR",
+    });
+  });
+
+  it("do not call the server's own denial a violation", async () => {
+    const { lines } = await linesOf(
+      {
+        touchCondition: "FALSE",
+        resultSql: "SELECT FALSE",
+        mode: "MIRROR_STALE",
+        reason: "MIRROR_STALE",
+      },
+      "UPDATE",
+    );
+
+    expect(lines).toEqual([
+      "warn [Arkveil] Touch condition for dataset billing.public.invoices reported MIRROR_STALE. Check the server log.",
+      'warn [Arkveil] touch condition for dataset billing.public.invoices served in degraded mode "MIRROR_STALE".',
+    ]);
+  });
+
+  it("name a check that a DELETE has no use for, without a word of a denial", async () => {
+    const { lines, result } = await linesOf(
+      { touchCondition: "TRUE", resultSql: "SELECT ok({{ids}})" },
+      "DELETE",
+    );
+
+    expect(lines).toEqual([
+      "error [Arkveil] Touch condition for dataset billing.public.invoices violates the contract: DELETE returned an unexpected resultSql. The SDK ignored it.",
+    ]);
+    expect(result).toEqual({ touchCondition: "TRUE", mode: "NORMAL" });
+  });
+
+  it("stay as they are when the condition is missing", async () => {
+    for (const operation of ["UPDATE", "DELETE"] as const) {
+      const { lines } = await linesOf({}, operation);
+
+      expect(lines).toEqual([
+        "error [Arkveil] Touch condition for dataset billing.public.invoices violates the contract: the response is missing touchCondition. Denying rather than proceeding unchecked.",
+      ]);
+    }
+  });
+});
+
+describe("a client without a logger", () => {
+  const check = {
+    actionCode: "invoices:edit",
+    user: {},
+    context: {},
+  };
+
+  async function consoleOf(respond: () => Promise<Response>) {
+    vi.stubGlobal("fetch", vi.fn(respond));
+    const lines: string[] = [];
+    const spies = (["log", "info", "warn", "error"] as const).map((level) =>
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        lines.push(`${level} ${args.map(String).join(" ")}`);
+      }),
+    );
+    try {
+      const arkveil = new Arkveil({
+        serviceUrl: "http://localhost:8080",
+        apiKey: API_KEY,
+        retryAttempts: 1,
+      });
+      await arkveil.checkPermission(check);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    return lines;
+  }
+
+  it("writes a refused key to the console", async () => {
+    expect(
+      await consoleOf(
+        async () =>
+          new Response(JSON.stringify({ detail: "Invalid API key" }), {
+            status: 401,
+            statusText: "Unauthorized",
+          }),
+      ),
+    ).toEqual([
+      "error [Arkveil] Permission check for action invoices:edit failed. The server returned 401 Unauthorized: Invalid API key. Check apiKey.",
+    ]);
+  });
+
+  it("writes an unreachable server to the console", async () => {
+    expect(
+      await consoleOf(async () => {
+        throw new TypeError("fetch failed");
+      }),
+    ).toEqual([
+      "error [Arkveil] Permission check for action invoices:edit failed: cannot reach http://localhost:8080 (fetch failed).",
+    ]);
+  });
+
+  it("writes nothing for a denial, a reason or a degraded mode", async () => {
+    expect(
+      await consoleOf(
+        async () =>
+          new Response(
+            JSON.stringify({
+              granted: false,
+              mode: "MIRROR_STALE",
+              reason: "MIRROR_STALE",
+            }),
+          ),
+      ),
+    ).toEqual([]);
   });
 });

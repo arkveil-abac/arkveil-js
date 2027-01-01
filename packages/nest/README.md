@@ -138,7 +138,7 @@ Use the `request` option to pass the request attributes a permission point needs
 
 Formulas treat a missing attribute as null. For example, `request.discount is null or user.role = "manager"` grants access when `request.discount` is missing.
 
-Send every attribute the action's policies read. Read each attribute from the same place your handler does. Return a plain object with its own enumerable attributes. The SDK checks the result before sending it. JSON omits undefined properties and values available only through prototype getters. If the result cannot be sent as given, the SDK denies access. The SDK also checks the results of `getUserAttributes` and `getContextAttributes`. Return `{}` when there are no attributes and your attribute type allows it. At runtime, the SDK also treats `undefined` and `null` as empty results. A value with a `toJSON` method, such as a model of an ORM, is sent as its JSON form. The guard logs errors thrown while building the check through Nest's `Logger`. Configure the SDK logger to see serialization and HTTP errors. An `UnauthorizedException` or a `ForbiddenException` thrown by the extractor is passed on unchanged and not logged.
+Send every attribute the action's policies read. Read each attribute from the same place your handler does. Return a plain object with its own enumerable attributes. The SDK checks the result before sending it. JSON omits undefined properties and values available only through prototype getters. If the result cannot be sent as given, the SDK denies access. The SDK also checks the results of `getUserAttributes` and `getContextAttributes`. Return `{}` when there are no attributes and your attribute type allows it. At runtime, the SDK also treats `undefined` and `null` as empty results. A value with a `toJSON` method, such as a model of an ORM, is sent as its JSON form. The guard logs errors thrown while building the check through Nest's `Logger`. Serialization and HTTP errors go there too, unless you configure a `logger`. An `UnauthorizedException` or a `ForbiddenException` thrown by the extractor is passed on unchanged and not logged.
 
 Nest runs guards before pipes. The extractor reads the raw request before the pipes validate the DTO.
 
@@ -207,7 +207,7 @@ export const PermissionPoint = createPermissionPoint<ArkveilCodes>();
 | `version`              | `string`   | No       | API version (default: "v1")                                        |
 | `timeout`              | `number`   | No       | Timeout per attempt, including the response body. Default 5000 ms. |
 | `retryAttempts`        | `number`   | No       | Maximum number of attempts, including the first. Default 3.        |
-| `logger`               | `Logger`   | No       | Custom logger instance                                             |
+| `logger`               | `Logger`   | No       | Gets every line of the SDK. Default: errors go to Nest's `Logger`. |
 | `getUserAttributes`    | `Function` | No       | Extract user attributes from request                               |
 | `getContextAttributes` | `Function` | No       | Extract context attributes from request                            |
 | `onDenied`             | `Function` | No       | Not called by the guard (see below)                                |
@@ -221,9 +221,10 @@ ArkveilModule.forRoot({
   serviceUrl: "https://api.arkveil.com",
   apiKey: "your-api-key",
   getUserAttributes: (req) => ({
-    // Custom logic to extract user attributes
-    id: req.headers["x-user-id"] || req.user?.id,
-    role: req.user?.role,
+    // Take the identity from your authentication, never from a header that
+    // the client can set.
+    id: req.user?.id,
+    role: req.user?.role ?? "guest",
   }),
 });
 ```
@@ -369,8 +370,11 @@ The module provides the core `Arkveil` client, so you can inject it and use
 the data-protection methods — `buildReadCondition` (a SQL condition to AND
 into your SELECTs), `buildWriteChecks` (the pre-state `touchSql` / post-state
 `resultSql` checks to run inside a mutation's transaction, over the ids it
-targets), and `buildTouchCondition` (a condition to compose into a bulk
-`UPDATE`/`DELETE`'s WHERE clause):
+targets), `buildWriteTemplates` (the checks of an INSERT, an upsert or several
+operations in one transaction, asked for before it), and
+`buildTouchCondition` (a condition to compose into a bulk
+`UPDATE`/`DELETE`'s WHERE clause, for an `UPDATE` together with the check of
+the changed rows):
 
 ```typescript
 import { Injectable } from "@nestjs/common";
@@ -391,15 +395,18 @@ export class PaymentsService {
       context: {},
       alias: "p",
     });
-    return this.db.query(`SELECT * FROM payments p WHERE ${readCondition}`);
+    return this.db.query(
+      `SELECT * FROM public.payments p WHERE ${readCondition}`,
+    );
   }
 }
 ```
 
 See the [`arkveil` core README](https://www.npmjs.com/package/arkveil) for the
 full contract: which check exists for CREATE/UPDATE/DELETE and when it runs,
-the CREATE `{{ids}}` template helper (`resolveCreateResultSql`), the two bulk
-recipes, and the fail-closed semantics.
+`substituteIds`, which puts the ids of the rows into a check, the recipes for an
+upsert, an order with its lines and a bulk change, and the fail-closed
+semantics.
 
 ## Best Practices
 
@@ -431,8 +438,7 @@ prevent the SDK from building the check. Inspect the Nest log.
 
 A check that was built but failed answers like a denial, with `You do not have
 permission to perform this action`. The guard warns that the check did not
-complete. If the check was built but failed, configure the SDK logger to see
-the cause. Check that:
+complete. The error line of `Arkveil` beside it names the cause. Check that:
 
 - Your Arkveil service URL is correct
 - Your API key is valid

@@ -1,23 +1,35 @@
-import type { Logger } from "./types/logger";
+import { FAILURES_TO_CONSOLE, type Logger } from "./types/logger";
 import { fetchWithRetry, type Answer } from "./utils/fetch-with-retry";
 import {
+  applyTouchConditionContract,
   applyWriteChecksContract,
+  applyWriteTemplatesContract,
   assertTouchOperation,
   CONTRACT_VIOLATION,
   DENY_CONDITION,
+  DENY_SQL,
+  denyTouchCondition,
   denyWriteChecks,
+  denyWriteTemplates,
   METADATA_MISSING,
   ATTRIBUTE_INCOMPATIBLE,
   MODE_NO_OP,
   MODE_UNAVAILABLE,
   normalizeDatasetCode,
+  prepareOperations,
   prepareWriteChecksIds,
+  type BulkUpdateResponse,
   type ReadConditionRequest,
   type ReadConditionResponse,
   type TouchConditionRequest,
   type TouchConditionResponse,
+  type TouchOperation,
   type WriteChecksRequest,
   type WriteChecksResponse,
+  type WriteOperation,
+  type WriteTemplatesDecision,
+  type WriteTemplatesRequest,
+  type WriteTemplatesResponse,
 } from "./data-conditions";
 
 /**
@@ -126,6 +138,10 @@ export interface ArkveilParams<
   version?: "v1";
   timeout?: number;
   retryAttempts?: number;
+  /**
+   * Gets every line of the SDK. Without it the SDK writes its error lines to
+   * the console, and no line about a denial.
+   */
   logger?: Logger;
 
   getUserAttributes?: (req: any) => TUser | Promise<TUser>;
@@ -212,6 +228,25 @@ export interface PermissionCheckResponse {
    * diagnostics.
    */
   mode: string;
+  /**
+   * The revision of the model that decided. Absent from an older server and
+   * from a store without a model. Compare it only between answers with the
+   * same `store`.
+   */
+  revision?: number;
+  /**
+   * The store of the model that decided. Treat it as text. `revision` counts
+   * the changes of this store alone, so the two together name one model.
+   * Absent from an older server, from a store without a model, and when the
+   * SDK itself denied.
+   */
+  store?: string;
+  /**
+   * The number of this decision. The log of the server has it too. Write it
+   * into your log beside what you then did. Absent from an older server and
+   * when the SDK itself denied.
+   */
+  decisionId?: string;
 }
 
 export class Arkveil<
@@ -234,7 +269,7 @@ export class Arkveil<
     reason?: string,
   ) => void | Promise<void>;
 
-  protected logger?: Logger;
+  protected logger: Logger;
 
   constructor(params: ArkveilParams<TUser, TContext>) {
     this.serviceUrl =
@@ -252,7 +287,7 @@ export class Arkveil<
     this.getUserAttributes = params.getUserAttributes;
     this.getContextAttributes = params.getContextAttributes;
     this.onDenied = params.onDenied;
-    this.logger = params.logger;
+    this.logger = params.logger ?? FAILURES_TO_CONSOLE;
   }
 
   /**
@@ -321,8 +356,8 @@ export class Arkveil<
    * not finite, an invalid date, a promise, a container such as a `Map` that
    * would lose its contents in JSON), a `serviceUrl` that is no
    * http:// or https:// URL and an `apiKey` that is missing or cannot be a
-   * header value. With a logger configured, the SDK reports failures, each
-   * with its own error line.
+   * header value. The SDK logs each of these failures with its own error
+   * line, without a configured logger to the console.
    */
   public async checkPermission(
     request: PermissionCheckRequest<TCode, TUser, TContext>,
@@ -335,7 +370,7 @@ export class Arkveil<
       return unavailable;
     }
     if (!isPermissionDecision(answer.data)) {
-      this.logger?.error(
+      this.logger.error(
         `${check} failed. The server answered ${answer.status}, but not with a permission decision. Check serviceUrl.`,
       );
       return unavailable;
@@ -359,8 +394,8 @@ export class Arkveil<
    * Fail-closed: transport failures and non-OK responses return
    * `{ readCondition: "FALSE", mode: "UNAVAILABLE" }`, so a degraded Arkveil
    * never widens access, and so does, without a call, what
-   * {@link checkPermission} refuses to send. With a logger configured, the
-   * SDK reports failures. A malformed `datasetCode` throws instead —
+   * {@link checkPermission} refuses to send. The SDK logs the failure. A
+   * malformed `datasetCode` throws instead —
    * that is a programming/configuration error, not a runtime condition.
    */
   public async buildReadCondition(
@@ -389,7 +424,7 @@ export class Arkveil<
       };
     }
     if (typeof data.readCondition !== "string") {
-      this.logger?.error(
+      this.logger.error(
         `[Arkveil] Read condition for dataset ${datasetCode} violates the contract: ` +
           "the response is missing readCondition. Denying rather than proceeding unchecked.",
       );
@@ -399,7 +434,7 @@ export class Arkveil<
         reason: CONTRACT_VIOLATION,
       };
     }
-    this.reportReason("Read condition", datasetCode, data.reason);
+    this.reportReason("Read condition", datasetCode, data);
     this.flagDegradedMode(
       "read condition",
       `dataset ${datasetCode}`,
@@ -426,7 +461,7 @@ export class Arkveil<
    * `ids` are required and non-empty for `UPDATE`/`DELETE` (sent as strings;
    * the server inlines them as typed literals) and must be absent for
    * `CREATE` — its `resultSql` comes back with the `{{ids}}` template, which
-   * `resolveCreateResultSql` fills with the ids the insert produced. A CREATE
+   * `substituteIds` fills with the ids the insert produced. A CREATE
    * denial can return `SELECT FALSE` without a template. An empty
    * `ids` list targets nothing, so the SDK skips the request entirely and
    * returns `{ mode: "NO_OP" }` — run no checks and no mutation.
@@ -440,8 +475,7 @@ export class Arkveil<
    * Fail-closed: transport failures and non-OK responses return `SELECT
    * FALSE` in every field the operation has, with `mode: "UNAVAILABLE"`, and
    * so does, without a call, what {@link checkPermission} refuses to send.
-   * With a logger configured, the SDK reports failures. A malformed
-   * `datasetCode`, an unknown
+   * The SDK logs the failure. A malformed `datasetCode`, an unknown
    * `operation`, or `ids` that contradict the operation throw instead — those
    * are programming/configuration errors, not runtime conditions.
    */
@@ -454,7 +488,7 @@ export class Arkveil<
 
     // Nothing targeted ⇒ nothing to authorize: no request, no checks.
     if (ids !== undefined && ids.length === 0) {
-      this.logger?.info(
+      this.logger.info(
         `[Arkveil] ${operation} on dataset ${datasetCode} targets no rows; skipping the write checks.`,
       );
       return { mode: MODE_NO_OP };
@@ -484,17 +518,89 @@ export class Arkveil<
         response.reason === CONTRACT_VIOLATION
           ? " Denying rather than proceeding unchecked."
           : "";
-      this.logger?.error(
+      this.logger.error(
         `[Arkveil] Write checks for dataset ${datasetCode} violate the contract: ${violation}.${denied}`,
       );
     }
-    this.reportReason("Write checks", datasetCode, response.reason);
+    this.reportReason("Write checks", datasetCode, response);
     this.flagDegradedMode(
       "write checks",
       `dataset ${datasetCode}`,
       response.mode,
     );
     return response;
+  }
+
+  /**
+   * Fetch the SQL checks for **several operations** on one dataset in one
+   * request (`POST /abac/conditions/write-templates`): an upsert, or an order
+   * whose lines are added, changed and removed. Ask before the transaction.
+   *
+   * The answer has a member for each operation you asked for. Each check
+   * carries the `{{ids}}` template, which `substituteIds` fills with the ids of
+   * the rows, or is `SELECT FALSE`. The ids never leave your application. Run `touchSql` before
+   * its statement and `resultSql` right after it, in one transaction, and roll
+   * back unless each returns `true`. An operation that changes no row needs no
+   * check. All checks come from one version of the model.
+   *
+   * | Mutation | Member            | `touchSql`            | `resultSql`          |
+   * | -------- | ----------------- | --------------------- | -------------------- |
+   * | CREATE   | `create`          | —                     | **after** the insert |
+   * | UPDATE   | `update`          | **before** the update | **after** the update |
+   * | DELETE   | `delete`          | **before** the delete | —                    |
+   *
+   * Fail-closed: a transport failure and a non-OK response, a 404 of an older
+   * server among them, return `SELECT FALSE` in every check, with
+   * `mode: "UNAVAILABLE"`, and so does, without a call, what
+   * {@link checkPermission} refuses to send. An answer with a missing check or
+   * with one that has no single place for the ids denies in every check, with
+   * `reason: "CONTRACT_VIOLATION"`. The SDK logs the failure. `substituteIds`
+   * gives `SELECT FALSE` back as it is, so your check then rolls back. A
+   * malformed `datasetCode` and a list that is empty or names anything but
+   * `CREATE`, `UPDATE` and `DELETE` throw.
+   */
+  public async buildWriteTemplates<
+    TOperations extends readonly WriteOperation[] | readonly [],
+  >(
+    request: WriteTemplatesRequest<TUser, TContext, TOperations>,
+  ): Promise<WriteTemplatesResponse<TOperations>> {
+    const datasetCode = normalizeDatasetCode(request.datasetCode);
+    const operations = prepareOperations(request.operations);
+
+    const data = await this.postConditions<WriteTemplatesDecision>(
+      "write-templates",
+      {
+        datasetCode,
+        user: request.user,
+        context: request.context,
+        operations,
+      },
+      `[Arkveil] Write templates request for dataset ${datasetCode}`,
+    );
+    if (data === undefined || data === CONTRACT_VIOLATION) {
+      return denyWriteTemplates(
+        operations,
+        MODE_UNAVAILABLE,
+        data,
+      ) as WriteTemplatesResponse<TOperations>;
+    }
+
+    const { response, violation } = applyWriteTemplatesContract(
+      operations,
+      data,
+    );
+    if (violation) {
+      this.logger.error(
+        `[Arkveil] Write templates for dataset ${datasetCode} violate the contract: ${violation}. Denying rather than proceeding unchecked.`,
+      );
+    }
+    this.reportReason("Write templates", datasetCode, response);
+    this.flagDegradedMode(
+      "write templates",
+      `dataset ${datasetCode}`,
+      response.mode,
+    );
+    return response as WriteTemplatesResponse<TOperations>;
   }
 
   /**
@@ -510,10 +616,10 @@ export class Arkveil<
    * - `DELETE … WHERE <predicate> AND (<touchCondition>)` — complete; a
    *   delete has no result phase.
    * - `UPDATE … WHERE <predicate> AND (<touchCondition>) RETURNING <pk>`,
-   *   then `buildWriteChecks({ operation: "UPDATE", ids: <returned ids> })`
-   *   and execute **only** `resultSql`. Never run `touchSql` post-hoc: the
-   *   pre-state it checks no longer exists, so it would deny legitimate
-   *   updates. Deny ⇒ roll back.
+   *   then the `resultSql` of the same answer, filled with the returned ids by
+   *   `substituteIds`. Roll back unless it returns `true`. Both parts
+   *   come from one version of the model. Do not ask `buildWriteChecks` for
+   *   the second part: the model can change between two requests.
    *
    * `touchCondition: "FALSE"` is a normal response (an empty touch union ⇒
    * the statement affects zero rows), not an error. When the ids are known
@@ -521,11 +627,21 @@ export class Arkveil<
    * is the stricter promise.
    *
    * Fail-closed: transport failures and non-OK responses return
-   * `{ touchCondition: "FALSE", mode: "UNAVAILABLE" }`, and so does, without
-   * a call, what {@link checkPermission} refuses to send. With a logger
-   * configured, the SDK reports failures. A malformed `datasetCode` or an
-   * operation with no WHERE clause (`CREATE`) throws.
+   * `{ touchCondition: "FALSE", mode: "UNAVAILABLE" }`, for an `UPDATE` with
+   * `resultSql: "SELECT FALSE"`, and so does, without a call, what
+   * {@link checkPermission} refuses to send. The SDK logs the failure. The
+   * mode `UNAVAILABLE`, a `resultSql` that is
+   * `DENY_SQL` and a `FALSE` with a `reason` mean that Arkveil gave no
+   * decision: stop before the statement, or an outage reads as "nothing to
+   * do". A malformed `datasetCode` or an operation with no WHERE clause
+   * (`CREATE`) throws. So does an `UPDATE` answer without `resultSql`, which
+   * an older server sends.
    */
+  public buildTouchCondition<TOperation extends TouchOperation>(
+    request: TouchConditionRequest<TUser, TContext> & { operation: TOperation },
+  ): Promise<
+    TOperation extends "UPDATE" ? BulkUpdateResponse : TouchConditionResponse
+  >;
   public async buildTouchCondition(
     request: TouchConditionRequest<TUser, TContext>,
   ): Promise<TouchConditionResponse> {
@@ -544,34 +660,38 @@ export class Arkveil<
       `[Arkveil] Touch condition request for dataset ${datasetCode}`,
     );
     if (data === undefined) {
-      return { touchCondition: DENY_CONDITION, mode: MODE_UNAVAILABLE };
+      return denyTouchCondition(operation, MODE_UNAVAILABLE);
     }
     if (data === CONTRACT_VIOLATION) {
-      return {
-        touchCondition: DENY_CONDITION,
-        mode: MODE_UNAVAILABLE,
-        reason: CONTRACT_VIOLATION,
-      };
+      return denyTouchCondition(
+        operation,
+        MODE_UNAVAILABLE,
+        CONTRACT_VIOLATION,
+      );
     }
 
-    if (typeof data.touchCondition !== "string") {
-      this.logger?.error(
-        `[Arkveil] Touch condition for dataset ${datasetCode} violates the contract: ` +
-          "the response is missing touchCondition. Denying rather than proceeding unchecked.",
+    const { response, violation } = applyTouchConditionContract(
+      operation,
+      datasetCode,
+      data,
+    );
+    if (violation) {
+      const denied =
+        response.resultSql === DENY_SQL ||
+        response.reason === CONTRACT_VIOLATION
+          ? " Denying rather than proceeding unchecked."
+          : "";
+      this.logger.error(
+        `[Arkveil] Touch condition for dataset ${datasetCode} violates the contract: ${violation}.${denied}`,
       );
-      return {
-        touchCondition: DENY_CONDITION,
-        mode: data.mode ?? MODE_UNAVAILABLE,
-        reason: CONTRACT_VIOLATION,
-      };
     }
-    this.reportReason("Touch condition", datasetCode, data.reason);
+    this.reportReason("Touch condition", datasetCode, response);
     this.flagDegradedMode(
       "touch condition",
       `dataset ${datasetCode}`,
-      data.mode,
+      response.mode,
     );
-    return data;
+    return response;
   }
 
   /**
@@ -580,7 +700,7 @@ export class Arkveil<
    * is logged, for the callers to apply their fail-closed defaults.
    */
   private async postConditions<T>(
-    endpoint: "read" | "write" | "touch",
+    endpoint: "read" | "write" | "write-templates" | "touch",
     payload: Record<string, unknown>,
     subject: string,
   ): Promise<T | typeof CONTRACT_VIOLATION | undefined> {
@@ -592,7 +712,7 @@ export class Arkveil<
     if (answer === undefined || answer === CONTRACT_VIOLATION) return answer;
     const { status, data } = answer;
     if (typeof data !== "object" || data === null || Array.isArray(data)) {
-      this.logger?.error(
+      this.logger.error(
         `${subject} failed. The server answered ${status}, but not with a JSON object. Check serviceUrl.`,
       );
       return undefined;
@@ -608,8 +728,9 @@ export class Arkveil<
    * cannot be sent as given, when `serviceUrl` is no http:// or https:// URL
    * or when `apiKey` cannot be sent. A line shows `serviceUrl` as its origin
    * and never shows `apiKey`. The SDK replaces the API key with `[apiKey]` in
-   * returned `mode` and `reason` strings. Its diagnostics use those same
-   * strings. This replacement leaves all other response fields unchanged. An
+   * returned `mode`, `reason` and `decisionId` strings. Its diagnostics use
+   * those same strings. This replacement leaves all other response fields
+   * unchanged. An
    * answer whose `mode` is no string, or whose `reason` is neither a string
    * nor null, is `CONTRACT_VIOLATION` once the member is named in a line.
    */
@@ -622,24 +743,24 @@ export class Arkveil<
   > {
     const prepared = prepareBody(payload);
     if ("refusal" in prepared) {
-      this.logger?.error(`${subject} was not sent. ${prepared.refusal}`);
+      this.logger.error(`${subject} was not sent. ${prepared.refusal}`);
       return undefined;
     }
     const origin = httpOrigin(this.serviceUrl);
     if (origin === undefined) {
-      this.logger?.error(
+      this.logger.error(
         `${subject} was not sent. serviceUrl is not an http:// or https:// URL. Check serviceUrl.`,
       );
       return undefined;
     }
     if (this.apiKey === "") {
-      this.logger?.error(
+      this.logger.error(
         `${subject} was not sent. apiKey is missing. Set apiKey to your Arkveil API key.`,
       );
       return undefined;
     }
     if (!isSendableHeaderValue(this.apiKey)) {
-      this.logger?.error(`${subject} was not sent. ${UNSENDABLE_API_KEY}`);
+      this.logger.error(`${subject} was not sent. ${UNSENDABLE_API_KEY}`);
       return undefined;
     }
 
@@ -664,7 +785,7 @@ export class Arkveil<
         },
       );
     } catch (error) {
-      this.logger?.error(
+      this.logger.error(
         `${subject} failed: cannot reach ${origin} (${shown(messageOf(error))}).`,
       );
       return undefined;
@@ -676,7 +797,7 @@ export class Arkveil<
       statusText: this.hideApiKey(answer.statusText),
     };
     if ("bodyError" in answer) {
-      this.logger?.error(
+      this.logger.error(
         ok
           ? `${subject} failed. The server answered ${answer.status}, but the body of the answer could not be read (${shown(messageOf(answer.bodyError))}).`
           : `${subject} failed. ${describeHttpFailure(shownStatus, undefined)} The body of the answer could not be read.`,
@@ -685,7 +806,7 @@ export class Arkveil<
     }
     if (!ok) {
       const detail = answerDetail(answer.body, (text) => this.hideApiKey(text));
-      this.logger?.error(
+      this.logger.error(
         `${subject} failed. ${describeHttpFailure(shownStatus, detail)}`,
       );
       return undefined;
@@ -697,7 +818,11 @@ export class Arkveil<
       data = undefined;
     }
     if (typeof data === "object" && data !== null) {
-      const told = data as { mode?: unknown; reason?: unknown };
+      const told = data as {
+        mode?: unknown;
+        reason?: unknown;
+        decisionId?: unknown;
+      };
       const malformed =
         told.mode !== undefined && typeof told.mode !== "string"
           ? "mode"
@@ -707,7 +832,7 @@ export class Arkveil<
             ? "reason"
             : undefined;
       if (malformed !== undefined) {
-        this.logger?.error(
+        this.logger.error(
           `${subject} failed. The server answered ${answer.status}, but the answer's ${malformed} is not a string. Check serviceUrl.`,
         );
         return CONTRACT_VIOLATION;
@@ -715,6 +840,9 @@ export class Arkveil<
       if (typeof told.mode === "string") told.mode = this.hideApiKey(told.mode);
       if (typeof told.reason === "string") {
         told.reason = this.hideApiKey(told.reason);
+      }
+      if (typeof told.decisionId === "string") {
+        told.decisionId = this.hideApiKey(told.decisionId);
       }
     }
     return { status: answer.status, data };
@@ -726,13 +854,14 @@ export class Arkveil<
    * `METADATA_MISSING` (the server found no usable dataset metadata) as an
    * error, `ATTRIBUTE_INCOMPATIBLE` (a value of the wrong type for its
    * schema) and any other reason, `EVALUATION_ERROR` among them, as a
-   * warning that names it.
+   * warning that names it. The error and the warning about any other reason
+   * name the decision to look for in the server log.
    * `CONTRACT_VIOLATION` is the SDK's own and logged where it is found.
    */
   private reportReason(
     operation: string,
     datasetCode: string,
-    reason: string | null | undefined,
+    { reason, decisionId }: { reason?: string | null; decisionId?: string },
   ): void {
     if (
       reason === undefined ||
@@ -743,15 +872,21 @@ export class Arkveil<
     }
     const subject = `[Arkveil] ${operation} for dataset ${datasetCode}`;
     if (reason === METADATA_MISSING) {
-      this.logger?.error(
-        `${subject} denied with reason ${METADATA_MISSING}. The server could not find usable dataset metadata. Check the dataset registration and the runtime mirror.`,
+      const number =
+        typeof decisionId === "string" ? ` Decision ${decisionId}.` : "";
+      this.logger.error(
+        `${subject} denied with reason ${METADATA_MISSING}. The server could not find usable dataset metadata. Check the dataset registration and the runtime mirror.${number}`,
       );
     } else if (reason === ATTRIBUTE_INCOMPATIBLE) {
-      this.logger?.warn(
+      this.logger.warn(
         `${subject} reported ${ATTRIBUTE_INCOMPATIBLE}. An attribute value does not match its declared type. A condition that depends on it cannot grant access. Other conditions can still grant access. Fix the value or its schema.`,
       );
     } else {
-      this.logger?.warn(`${subject} reported ${reason}. Check the server log.`);
+      const place =
+        typeof decisionId === "string"
+          ? `the server log for decision ${decisionId}`
+          : "the server log";
+      this.logger.warn(`${subject} reported ${reason}. Check ${place}.`);
     }
   }
 
@@ -764,7 +899,7 @@ export class Arkveil<
     mode: string,
   ): void {
     if (mode !== "NORMAL") {
-      this.logger?.warn(
+      this.logger.warn(
         `[Arkveil] ${operation} for ${subject} served in degraded mode "${mode}".`,
       );
     }
